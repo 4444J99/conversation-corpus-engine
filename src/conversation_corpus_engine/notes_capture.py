@@ -45,6 +45,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import unicodedata
 import zlib
 from collections import Counter
 from collections.abc import Iterator
@@ -130,8 +131,15 @@ _GDOC_COUNTS = (
     "gdocs_skipped_symlink",
     "gdocs_skipped_duplicate_path",
     "gdocs_with_drive_id",
+    "gdocs_without_drive_id_ambiguous",
+    "gdocs_without_drive_id_refused",
+    "gdocs_without_drive_id_duplicate_path",
+    "gdocs_without_drive_id_duplicate_target",
+    "gdocs_without_drive_id_unmatched",
     "gdocs_ids_ambiguous",
     "gdocs_ids_refused",
+    "gdocs_ids_ignored_non_doc",
+    "gdocs_ids_shortcuts_resolved",
     "gdocs_characters",
 )
 _DRIVE_COUNTS = (
@@ -766,11 +774,28 @@ def collect_google_docs(
     return found
 
 
-def read_drive_ids(path: Path, counts: Counter[str], findings: list[dict[str, Any]]):
+@dataclass(frozen=True)
+class _DriveIdMap:
+    resolved: dict[str, str]
+    ambiguous: dict[str, list[str]]
+    refused: set[str]
+    shortcut_paths: set[str]
+    nfc_resolved: dict[str, str]
+    nfc_ambiguous: dict[str, list[str]]
+    nfc_refused: set[str]
+    nfc_shortcut_paths: set[str]
+
+
+def _read_drive_id_map(
+    path: Path, counts: Counter[str], findings: list[dict[str, Any]]
+) -> _DriveIdMap:
     """Drive file ids by export-relative path, from the JSON list `rclone lsjson -R` prints.
 
-    The list is read through a no-follow descriptor within a size bound. A path that two Drive
-    files share is ambiguous, so it gets no id and is counted; the Doc still gets its title.
+    The list is read through a no-follow descriptor within a size bound. Non-Doc files (images,
+    PDFs, spreadsheets, archives) are counted and ignored so their rows do not pollute Doc ID
+    counts. Google Drive shortcuts whose IDs carry `<target_id>\\t<shortcut_id>` resolve to
+    `<target_id>`. A Doc path that two Drive files share is marked ambiguous with its candidate
+    ids preserved, so it gets no automatic id and can be reviewed explicitly.
     """
     try:
         descriptor = os.open(_absolute(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -788,37 +813,168 @@ def read_drive_ids(path: Path, counts: Counter[str], findings: list[dict[str, An
         raise CaptureRefused("Drive id list is not valid JSON") from None
     if not isinstance(rows, list):
         raise CaptureRefused("Drive id list is not a JSON list")
-    ids: dict[str, str] = {}
-    ambiguous: set[str] = set()
+    by_path: dict[str, set[str]] = {}
+    refused: set[str] = set()
+    direct_paths: set[str] = set()
+    shortcut_candidate_paths: set[str] = set()
     for row in rows:
         if not isinstance(row, dict) or row.get("IsDir"):
             continue
-        name, identity = row.get("Path"), row.get("ID")
-        if (
-            not isinstance(name, str)
-            or not isinstance(identity, str)
-            or not _DRIVE_ID.fullmatch(identity)
-        ):
+        name, raw_identity = row.get("Path"), row.get("ID")
+        if not isinstance(name, str) or not name:
             counts["gdocs_ids_refused"] += 1
             continue
-        if name in ids or name in ambiguous:
-            ids.pop(name, None)
-            ambiguous.add(name)
+        if not name.lower().endswith(GDOC_SUFFIXES):
+            counts["gdocs_ids_ignored_non_doc"] += 1
             continue
-        ids[name] = identity
+        if isinstance(raw_identity, str) and _DRIVE_ID.fullmatch(raw_identity):
+            identity = raw_identity
+            direct_paths.add(name)
+        elif isinstance(raw_identity, str) and "\t" in raw_identity:
+            parts = raw_identity.split("\t")
+            if len(parts) == 2 and all(_DRIVE_ID.fullmatch(part) for part in parts):
+                identity = parts[0]
+                shortcut_candidate_paths.add(name)
+                counts["gdocs_ids_shortcuts_resolved"] += 1
+            else:
+                counts["gdocs_ids_refused"] += 1
+                refused.add(name)
+                continue
+        else:
+            counts["gdocs_ids_refused"] += 1
+            refused.add(name)
+            continue
+        by_path.setdefault(name, set()).add(identity)
+
+    resolved: dict[str, str] = {}
+    ambiguous: dict[str, list[str]] = {}
+    for name, id_set in by_path.items():
+        if len(id_set) > 1 or name in refused:
+            ambiguous[name] = sorted(id_set)
+        else:
+            resolved[name] = next(iter(id_set))
     counts["gdocs_ids_ambiguous"] += len(ambiguous)
-    return ids
+    shortcut_paths = {
+        name for name in resolved if name in shortcut_candidate_paths and name not in direct_paths
+    }
+
+    nfc_by_path: dict[str, set[str]] = {}
+    for name, id_set in by_path.items():
+        nfc_by_path.setdefault(unicodedata.normalize("NFC", name), set()).update(id_set)
+    nfc_refused_set = {unicodedata.normalize("NFC", name) for name in refused}
+    nfc_direct_paths = {unicodedata.normalize("NFC", name) for name in direct_paths}
+    nfc_shortcut_candidates = {
+        unicodedata.normalize("NFC", name) for name in shortcut_candidate_paths
+    }
+    nfc_resolved: dict[str, str] = {}
+    nfc_ambiguous: dict[str, list[str]] = {}
+    for nfc, id_set in nfc_by_path.items():
+        if len(id_set) > 1 or nfc in nfc_refused_set:
+            nfc_ambiguous[nfc] = sorted(id_set)
+        else:
+            nfc_resolved[nfc] = next(iter(id_set))
+    nfc_shortcut_paths = {
+        nfc
+        for nfc in nfc_resolved
+        if nfc in nfc_shortcut_candidates and nfc not in nfc_direct_paths
+    }
+
+    return _DriveIdMap(
+        resolved=resolved,
+        ambiguous=ambiguous,
+        refused=refused,
+        shortcut_paths=shortcut_paths,
+        nfc_resolved=nfc_resolved,
+        nfc_ambiguous=nfc_ambiguous,
+        nfc_refused=nfc_refused_set,
+        nfc_shortcut_paths=nfc_shortcut_paths,
+    )
+
+
+def read_drive_ids(
+    path: Path, counts: Counter[str], findings: list[dict[str, Any]]
+) -> dict[str, str]:
+    """Drive file ids by export-relative path, from the JSON list `rclone lsjson -R` prints."""
+    return _read_drive_id_map(path, counts, findings).resolved
+
+
+def _resolve_google_doc_identity(
+    relative: str,
+    identifier: str,
+    id_map: _DriveIdMap | None,
+    duplicate_export_paths: set[str] | None,
+    colliding_nfc_exports: set[str] | None,
+    counts: Counter[str],
+    findings: list[dict[str, Any]] | None,
+) -> tuple[str | None, str, list[str], bool]:
+    if id_map is None:
+        return None, "no_id_list", [], False
+    if duplicate_export_paths and relative in duplicate_export_paths:
+        counts["gdocs_without_drive_id_duplicate_path"] += 1
+        return None, "duplicate_export_path", [], False
+    if relative in id_map.resolved:
+        return id_map.resolved[relative], "resolved", [], relative in id_map.shortcut_paths
+    if relative in id_map.ambiguous:
+        candidates = id_map.ambiguous[relative]
+        counts["gdocs_without_drive_id_ambiguous"] += 1
+        if findings is not None:
+            _find(
+                findings,
+                "google_doc_id_ambiguous",
+                identifier=identifier,
+                candidate_count=len(candidates),
+            )
+        return None, "ambiguous", candidates, False
+    if relative in id_map.refused:
+        counts["gdocs_without_drive_id_refused"] += 1
+        if findings is not None:
+            _find(findings, "google_doc_id_refused", identifier=identifier)
+        return None, "refused", [], False
+    nfc = unicodedata.normalize("NFC", relative)
+    if (
+        colliding_nfc_exports
+        and nfc in colliding_nfc_exports
+        and (nfc in id_map.nfc_resolved or nfc in id_map.nfc_ambiguous or nfc in id_map.nfc_refused)
+    ):
+        counts["gdocs_without_drive_id_duplicate_path"] += 1
+        return None, "duplicate_export_path", [], False
+    if nfc in id_map.nfc_resolved:
+        return id_map.nfc_resolved[nfc], "resolved", [], nfc in id_map.nfc_shortcut_paths
+    if nfc in id_map.nfc_ambiguous:
+        candidates = id_map.nfc_ambiguous[nfc]
+        counts["gdocs_without_drive_id_ambiguous"] += 1
+        if findings is not None:
+            _find(
+                findings,
+                "google_doc_id_ambiguous",
+                identifier=identifier,
+                candidate_count=len(candidates),
+            )
+        return None, "ambiguous", candidates, False
+    if nfc in id_map.nfc_refused:
+        counts["gdocs_without_drive_id_refused"] += 1
+        if findings is not None:
+            _find(findings, "google_doc_id_refused", identifier=identifier)
+        return None, "refused", [], False
+    counts["gdocs_without_drive_id_unmatched"] += 1
+    return None, "unmatched", [], False
 
 
 def _write_google_docs(
     found: dict[str, tuple[str, str]],
     destination: Path,
     counts: Counter[str],
-    ids: dict[str, str] | None = None,
+    id_map: _DriveIdMap | None = None,
+    duplicate_export_paths: set[str] | None = None,
+    findings: list[dict[str, Any]] | None = None,
 ) -> tuple[set[str], list[dict[str, Any]]]:
     current: set[str] = set()
     index: list[dict[str, Any]] = []
     checked: set[Path] = set()
+    nfc_export_counts = Counter(unicodedata.normalize("NFC", rel) for rel in found)
+    colliding_nfc_exports = {nfc for nfc, count in nfc_export_counts.items() if count > 1}
+    prepared: list[tuple[str, str, str, Path, bytes, int, str | None, str, list[str]]] = []
+    winner_by_id: dict[str, tuple[bool, str]] = {}
     for relative in sorted(found):
         title, text = found[relative]
         name = hashlib.sha256(relative.encode("utf-8")).hexdigest()[:24]
@@ -834,8 +990,55 @@ def _write_google_docs(
         else:
             _write_atomic(path, data)
             counts["gdocs_written"] += 1
-        counts["gdocs_characters"] += len(text)
-        identity = (ids or {}).get(relative)
+        char_count = len(text)
+        counts["gdocs_characters"] += char_count
+        identity, identity_status, candidate_ids, is_shortcut = _resolve_google_doc_identity(
+            relative,
+            name,
+            id_map,
+            duplicate_export_paths,
+            colliding_nfc_exports,
+            counts,
+            findings,
+        )
+        if identity is not None:
+            candidate_key = (is_shortcut, relative)
+            if identity not in winner_by_id or candidate_key < winner_by_id[identity]:
+                winner_by_id[identity] = candidate_key
+        prepared.append(
+            (
+                relative,
+                title,
+                name,
+                path,
+                data,
+                char_count,
+                identity,
+                identity_status,
+                candidate_ids,
+            )
+        )
+
+    for (
+        relative,
+        title,
+        name,
+        path,
+        data,
+        char_count,
+        resolved_identity,
+        resolved_status,
+        resolved_candidates,
+    ) in prepared:
+        if resolved_identity is not None and winner_by_id[resolved_identity][1] != relative:
+            identity: str | None = None
+            identity_status = "duplicate_target_id"
+            candidate_ids = [resolved_identity]
+            counts["gdocs_without_drive_id_duplicate_target"] += 1
+        else:
+            identity = resolved_identity
+            identity_status = resolved_status
+            candidate_ids = resolved_candidates
         counts["gdocs_with_drive_id"] += int(identity is not None)
         index.append(
             {
@@ -843,12 +1046,14 @@ def _write_google_docs(
                 # The identity a Drive document has everywhere else in the library, so a Doc
                 # read again is a new revision of that record, never a second record.
                 **({"provider": "googledrive", "source_id": identity} if identity else {}),
+                "identity_status": identity_status,
+                **({"candidate_source_ids": candidate_ids} if candidate_ids else {}),
                 "path": str(path.relative_to(destination)),
                 "title": _clean_label(title, 300),
                 "folder": _clean_label(
                     "" if Path(relative).parent == Path() else str(Path(relative).parent), 500
                 ),
-                "characters": len(text),
+                "characters": char_count,
                 "sha256": hashlib.sha256(data).hexdigest(),
             }
         )
@@ -994,6 +1199,8 @@ def _merged_index(path: Path, rows: list[dict[str, Any]]) -> bytes:
                 # identity wins, and this earlier row keeps only its title.
                 if (provider, identity) in held:
                     row = {k: v for k, v in row.items() if k not in ("provider", "source_id")}
+                    if "identity_status" in row or str(name).startswith(f"{GDOCS_FOLDER}/"):
+                        row["identity_status"] = "superseded"
                 else:
                     held.add((provider, identity))
             else:
@@ -1092,10 +1299,15 @@ def capture_notes_and_docs(
         ambiguous_paths: set[str] = set()
         found = collect_google_docs(exports, counts, findings, ambiguous_paths)
         sources.append({"source": "google-docs-export", "roots": len(exports)})
-        ids = read_drive_ids(google_docs_ids, counts, findings) if google_docs_ids else None
-        if ids:
-            ids = {name: value for name, value in ids.items() if name not in ambiguous_paths}
-        current_gdocs, gdoc_index = _write_google_docs(found, destination, counts, ids)
+        id_map = _read_drive_id_map(google_docs_ids, counts, findings) if google_docs_ids else None
+        current_gdocs, gdoc_index = _write_google_docs(
+            found,
+            destination,
+            counts,
+            id_map=id_map,
+            duplicate_export_paths=ambiguous_paths,
+            findings=findings,
+        )
         entries.append(google_docs_entry(destination))
 
     destination.mkdir(parents=True, exist_ok=True)
