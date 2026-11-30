@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -885,3 +886,67 @@ def test_no_id_list_and_duplicate_export_path_record_explicit_statuses(tmp_path)
     row_dup = json.loads((out_dup / "gdocs-index.jsonl").read_text().strip())
     assert row_dup["identity_status"] == "duplicate_export_path"
     assert "source_id" not in row_dup
+
+
+def test_shortcut_and_direct_target_deduplicate_without_losing_alias_title(tmp_path):
+    root = tmp_path / "gdocs-export"
+    root.mkdir()
+    (root / "Alias.md").write_text("target body\n")
+    (root / "Original.md").write_text("target body\n")
+    ids = _ids(
+        tmp_path,
+        [
+            {"Path": "Alias.md", "ID": "1TargetDriveId123\t2ShortcutDriveId1", "IsDir": False},
+            {"Path": "Original.md", "ID": "1TargetDriveId123", "IsDir": False},
+        ],
+    )
+    out = tmp_path / "out"
+    receipt = notes_capture.capture_notes_and_docs(
+        out, google_docs_exports=[root], google_docs_ids=ids
+    )
+    counts = receipt["counts"]
+    assert counts["gdocs_with_drive_id"] == 1
+    assert counts["gdocs_without_drive_id_duplicate_target"] == 1
+    rows = {
+        row["title"]: row
+        for row in map(json.loads, (out / "gdocs-index.jsonl").read_text().splitlines())
+    }
+    assert rows["Original"]["identity_status"] == "resolved"
+    assert rows["Original"]["source_id"] == "1TargetDriveId123"
+    assert rows["Alias"]["identity_status"] == "duplicate_target_id"
+    assert rows["Alias"]["candidate_source_ids"] == ["1TargetDriveId123"]
+    assert "source_id" not in rows["Alias"]
+    entry = next(e for e in receipt["manifest_entries"] if e["id"] == "google-docs")
+    report: dict = {}
+    records = {r.title: r for r in iter_documents([entry], report=report)}
+    assert report["findings"] == []
+    assert records["Original"].provider == "googledrive"
+    assert records["Alias"].provider == "documents"
+
+
+def test_colliding_nfc_export_paths_withhold_fallback_drive_id(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    found = {
+        "Caf\u00e9.md": ("Caf\u00e9", "nfc body\n"),
+        "Cafe\u0301.md": ("Cafe\u0301", "nfd body\n"),
+    }
+    id_map = notes_capture._DriveIdMap(
+        resolved={"Caf\u00e9.md": "1CafeDriveId123456"},
+        ambiguous={},
+        refused=set(),
+        shortcut_paths=set(),
+        nfc_resolved={"Caf\u00e9.md": "1CafeDriveId123456"},
+        nfc_ambiguous={},
+        nfc_refused=set(),
+        nfc_shortcut_paths=set(),
+    )
+    counts: Counter[str] = Counter()
+    _, index = notes_capture._write_google_docs(found, out, counts, id_map=id_map)
+    by_title = {row["title"]: row for row in index}
+    assert by_title["Caf\u00e9"]["identity_status"] == "resolved"
+    assert by_title["Caf\u00e9"]["source_id"] == "1CafeDriveId123456"
+    assert by_title["Cafe\u0301"]["identity_status"] == "duplicate_export_path"
+    assert "source_id" not in by_title["Cafe\u0301"]
+    assert counts["gdocs_with_drive_id"] == 1
+    assert counts["gdocs_without_drive_id_duplicate_path"] == 1
