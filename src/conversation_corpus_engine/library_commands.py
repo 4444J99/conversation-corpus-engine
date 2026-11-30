@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from .library_cards import export_cards, is_card_folder, verify_cards
 from .library_export import EXPORT_PROFILES, LEGACY_PROFILE, export_library, verify_export
 from .library_inventory import DEFAULT_MAX_SECONDS, InventorySources, build_inventory
 from .library_passages import PASSAGE_LIMIT
+from .library_paths import _no_symlinks
 from .library_read_metadata import MAX_ATTACHMENTS, message_metadata, sequence_attachment_count
 from .library_store import (
     BROAD_QUERY_HINT,
@@ -41,7 +43,10 @@ from .library_store import (
 )
 from .library_vault import VAULT_PROFILES
 from .library_vault_gate import describe_findings, measure_vault
+from .library_zettel_extract import DEFAULT_LIMIT as ZETTEL_EXTRACT_LIMIT
+from .library_zettel_extract import extract_library_zettels
 from .library_zettel_files import authorize_destination as authorize_zettel_destination
+from .library_zettel_notes import FOLDER_ERROR as ZETTEL_FOLDER_ERROR
 from .library_zettel_notes import export_zettel_notes
 from .notes_capture import DEFAULT_NOTES_STORE, capture_notes_and_docs
 from .origin_hints import load_origin_hints
@@ -847,6 +852,46 @@ def add_library_parser(subparsers: Any) -> Any:
         help="obsidian-md only: private notes directory, outside the library store and "
         "outside every Git work tree or ignored by it",
     )
+    extract_zettels = sub.add_parser(
+        "extract-zettels",
+        help="Deterministically extract atomic quote-backed Zettels from the open library",
+    )
+    common(extract_zettels)
+    extract_zettels.add_argument(
+        "--out",
+        type=Path,
+        help="Private Zettel notes directory outside the library store and outside Git",
+    )
+    extract_zettels.add_argument(
+        "--envelope-out",
+        type=Path,
+        help="Private JSON file receiving the cce.reviewed-zettels.v1 envelope",
+    )
+    extract_zettels.add_argument(
+        "--limit",
+        type=int,
+        default=ZETTEL_EXTRACT_LIMIT,
+        help=f"Maximum Zettels to extract (1 to {ZETTEL_FOLDER_ERROR})",
+    )
+    extract_zettels.add_argument(
+        "--per-record",
+        type=int,
+        default=2,
+        help="Maximum Zettels extracted per source record",
+    )
+    extract_zettels.add_argument("--wing", choices=("ai", "authored"))
+    extract_zettels.add_argument("--provider", action="append", default=[])
+    extract_zettels.add_argument(
+        "--exclude-term",
+        action="append",
+        default=[],
+        help="Skip candidate records or spans containing this case-insensitive substring",
+    )
+    extract_zettels.add_argument(
+        "--origin-hints",
+        type=Path,
+        help="Git-history origin hints for obsidian-md quote authorship",
+    )
     export = sub.add_parser(
         "export", help="Write the private reading export, optionally with reviewed Zettel pages"
     )
@@ -1242,6 +1287,28 @@ def _inventory_command(args: argparse.Namespace) -> int:
     return 0 if receipt["status"] == "complete" else 3
 
 
+def _write_envelope_file(path: Path, envelope: dict[str, Any]) -> Path:
+    resolved = path.expanduser().absolute()
+    _no_symlinks(resolved)
+    require_git_private(resolved.parent)
+    resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = (json.dumps(envelope, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    fd, temp_name = tempfile.mkstemp(prefix=".cce-envelope-", dir=str(resolved.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp_path.chmod(0o600)
+        temp_path.replace(resolved)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return resolved
+
+
 def handle_library(args: argparse.Namespace) -> int:
     try:
         if args.action == "inventory":
@@ -1275,6 +1342,20 @@ def handle_library(args: argparse.Namespace) -> int:
                 # The notes quote the library's text: authorise where they land before the
                 # library or the reviewed envelope is read.
                 authorize_zettel_destination(args.out)
+        if args.action == "extract-zettels":
+            hints = None
+            if args.out is None and args.envelope_out is None:
+                raise ValueError("provide --out or --envelope-out")
+            if getattr(args, "origin_hints", None) is not None:
+                if args.out is None:
+                    raise ValueError("--origin-hints requires --out")
+                hints = load_origin_hints(args.origin_hints.expanduser())
+                hints.refuse_findings()
+            if args.out is not None:
+                authorize_zettel_destination(args.out)
+            if args.envelope_out is not None:
+                _no_symlinks(args.envelope_out.expanduser().absolute())
+                require_git_private(args.envelope_out.expanduser().absolute().parent)
         store = configured_store(args.store_root)
         if args.action == "build":
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -1334,6 +1415,37 @@ def handle_library(args: argparse.Namespace) -> int:
                     else:
                         exporter = zettel_atoms if args.format == "atoms-jsonl" else export_zettels
                         result = exporter(library, envelope.get("zettels"))
+                elif args.action == "extract-zettels":
+                    envelope = extract_library_zettels(
+                        library,
+                        limit=args.limit,
+                        per_record=args.per_record,
+                        wing=args.wing,
+                        providers=args.provider or None,
+                        exclude_terms=args.exclude_term,
+                    )
+                    envelope_path = (
+                        str(_write_envelope_file(args.envelope_out, envelope))
+                        if args.envelope_out is not None
+                        else None
+                    )
+                    notes_receipt = (
+                        export_zettel_notes(
+                            library,
+                            envelope["zettels"],
+                            args.out,
+                            store_root=store,
+                            origin_hints=hints,
+                        )
+                        if args.out is not None
+                        else None
+                    )
+                    result = {
+                        "schema": "cce.zettel-extract-receipt.v1",
+                        "extracted": len(envelope["zettels"]),
+                        "envelope_path": envelope_path,
+                        "notes_receipt": notes_receipt,
+                    }
                 elif args.action == "profile":
                     annotations = json.loads(args.annotations.read_text(encoding="utf-8"))
                     result = extract_persona_lexicon(
