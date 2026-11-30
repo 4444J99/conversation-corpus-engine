@@ -223,3 +223,172 @@ def test_extract_zettels_refuses_git_visible_destination_before_reading_library(
     )
     assert code == 2
     assert "Git-visible" in capsys.readouterr().err
+
+
+def _seed_batch_library(tmp_path: Path) -> tuple[Library, Path]:
+    store = tmp_path / "store"
+    store.mkdir()
+    library = Library.create(tmp_path / "library.sqlite")
+    samples = [
+        (
+            "applenotes",
+            "note",
+            "authored",
+            "notes",
+            "user",
+            "typed",
+            "Harbour Morning Checklist",
+            "Check the barometer dial before untying the wooden dinghy line.",
+        ),
+        (
+            "applenotes",
+            "note",
+            "authored",
+            "notes",
+            "user",
+            "typed",
+            "Harbour Evening Routine",
+            "Coiled mooring lines stay dry under the cedar boathouse awning.",
+        ),
+        (
+            "chatgpt",
+            "chat",
+            "ai",
+            "conversations",
+            "user",
+            "typed",
+            "Beacon Lens Polishing",
+            "Polish the brass lantern reflector gently with a soft linen cloth.",
+        ),
+        (
+            "claude",
+            "chat",
+            "ai",
+            "conversations",
+            "assistant",
+            "reply",
+            "Tide Gauge Calibration",
+            "Calibrate the tide float against the stone marker at slack water.",
+        ),
+        (
+            "gemini",
+            "chat",
+            "ai",
+            "conversations",
+            "model",
+            "reply",
+            "Foghorn Bell Inspection",
+            "Inspect the bronze foghorn striker spring before autumn gales arrive.",
+        ),
+    ]
+    for idx, (provider, kind, wing, lane, role, channel, title, sentence) in enumerate(samples):
+        library.put(
+            Conversation(
+                provider=provider,
+                source_id=f"batch-src-{idx}",
+                kind=kind,
+                title=title,
+                created=f"2026-04-0{idx + 1}T09:00:00+00:00",
+                updated=f"2026-04-0{idx + 1}T10:00:00+00:00",
+                extra={"wing": wing, "lane": lane},
+                messages=[
+                    Message(
+                        id=f"msg-{idx}",
+                        role=role,
+                        channel=channel,
+                        typed_chars=len(sentence) if role == "user" else None,
+                        ts=f"2026-04-0{idx + 1}T09:00:00+00:00",
+                        text=sentence,
+                    )
+                ],
+            )
+        )
+    return library, store
+
+
+def test_extract_zettels_all_writes_bounded_idempotent_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    library, store = _seed_batch_library(tmp_path)
+    monkeypatch.setattr(
+        library_commands,
+        "open_library",
+        lambda _root: (store, Library(tmp_path / "library.sqlite")),
+    )
+    out = tmp_path / "zettel-batches"
+    env_out = tmp_path / "zettel-batches-envelope.json"
+    argv = [
+        "library",
+        "extract-zettels",
+        "--store-root",
+        str(store),
+        "--all",
+        "--batch-size",
+        "2",
+        "--per-record",
+        "1",
+        "--out",
+        str(out),
+        "--envelope-out",
+        str(env_out),
+    ]
+    try:
+        first = handle_library(build_parser().parse_args(argv))
+        assert first == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["schema"] == "cce.zettel-batches-receipt.v1"
+        assert payload["extracted"] == 5
+        assert payload["batch_count"] == 3
+        assert payload["written"] == 5
+        assert payload["unchanged"] == 0
+        assert payload["authorship_counts"]["human"] == 3
+        assert payload["authorship_counts"]["agent"] == 2
+        assert (out / "cce-zettel-batches-receipt.json").is_file()
+        assert env_out.is_file()
+        envelope = json.loads(env_out.read_text(encoding="utf-8"))
+        assert envelope["schema"] == ZETTEL_SCHEMA
+        assert len(envelope["zettels"]) == 5
+
+        all_titles: list[str] = []
+        for idx, expected_count in ((1, 2), (2, 2), (3, 1)):
+            shard = out / "batches" / f"batch-{idx:04d}" / "notes" / "zettel"
+            files = sorted(shard.glob("*.md"))
+            assert len(files) == expected_count
+            for md in files:
+                report = lint_note(md.read_text(encoding="utf-8"))
+                assert report["errors"] == []
+                assert report["warnings"] == []
+            all_titles.extend(md.name for md in files)
+        assert len(all_titles) == len(set(all_titles))
+
+        second = handle_library(build_parser().parse_args(argv))
+        assert second == 0
+        rerun = json.loads(capsys.readouterr().out)
+        assert rerun["extracted"] == 5
+        assert rerun["written"] == 0
+        assert rerun["unchanged"] == 5
+
+        limited = handle_library(
+            build_parser().parse_args(
+                [
+                    "library",
+                    "extract-zettels",
+                    "--store-root",
+                    str(store),
+                    "--all",
+                    "--batch-size",
+                    "2",
+                    "--max-batches",
+                    "2",
+                    "--out",
+                    str(tmp_path / "zettel-capped"),
+                ]
+            )
+        )
+        assert limited == 0
+        capped = json.loads(capsys.readouterr().out)
+        assert capped["batch_count"] == 2
+        assert capped["extracted"] == 4
+        capsys.readouterr()
+    finally:
+        library.close()
