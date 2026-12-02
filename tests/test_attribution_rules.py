@@ -172,6 +172,35 @@ def test_a_record_info_built_by_hand_with_only_the_provider_is_still_third_party
     assert view(text, spans) == [("third_party_origin", "third_party", text)]
 
 
+MESSAGES = RecordInfo(provider="imessage", kind="chat", wing="authored")
+
+
+def test_a_message_marked_from_someone_else_is_theirs_whatever_its_role_and_typed_count() -> None:
+    text = "See you at eight, I'll bring the book."
+    for record in (MESSAGES, CHAT, NOTE):
+        for typed in ("all", 0, None):
+            spans = run(text, typed=typed, meta={"from_me": False}, record=record)
+            assert view(text, spans) == [("other_participant", "third_party", text)]
+
+
+@pytest.mark.parametrize("flag", [True, None, 0, "false", "False", ""])
+def test_only_a_literal_false_from_me_flag_moves_a_message_off_the_owner(flag) -> None:
+    text = "Running late, start without me."
+    meta = {} if flag is None else {"from_me": flag}
+    spans = run(text, meta=meta, record=MESSAGES)
+    assert view(text, spans) == [("typed_prefix", "owner", text)]
+
+
+def test_the_owners_own_chat_message_stays_owner_and_agent_turns_stay_agent() -> None:
+    text = "On my way."
+    assert view(text, run(text, meta={"from_me": True}, record=MESSAGES)) == [
+        ("typed_prefix", "owner", text)
+    ]
+    assert view(text, run(text, role="assistant", channel="reply", record=MESSAGES)) == [
+        ("agent_family", "agent", text)
+    ]
+
+
 def test_unclaimed_text_is_unknown_never_owner() -> None:
     text = "Plain words on a channel no rule vouches for."
     spans = run(text, channel="project")
@@ -1960,6 +1989,7 @@ def test_text_that_cannot_be_encoded_is_one_unknown_span_not_an_exception(text: 
 def test_the_rule_table_has_one_documented_order() -> None:
     assert [(rule.id, rule.author) for rule in RULES] == [
         ("third_party_origin", "third_party"),
+        ("other_participant", "third_party"),
         ("agent_family", "agent"),
         ("document_origin", "agent"),
         ("inline_injection", "agent"),

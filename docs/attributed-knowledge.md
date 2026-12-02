@@ -472,7 +472,7 @@ published library generation. A provider's `user` role is not proof that the own
 span: injected system text, command output and tool results sit inside user turns, pasted logs,
 quotes, tables, emails and code are not the owner's prose, an assistant's answer can be pasted
 back into a turn, and AI-written skill and instruction files are filed under documents. The
-engine (`conversation_corpus_engine.attribution_rules`, version `cce.attribution-rules@11`)
+engine (`conversation_corpus_engine.attribution_rules`, version `cce.attribution-rules@12`)
 therefore labels a span `owner` only when an owner-granting rule claims it and no other rule
 does. When a rule is ambiguous the text becomes `unknown` or a non-owner class, never owner.
 **No rule is profile-eligible until the precision gate below is met**, and every span the
@@ -497,10 +497,10 @@ annotations, the census and the sample; it does not abort the run.
 
 ### Rules version
 
-The version string (`cce.attribution-rules@11`) names the rule semantics and every artifact carries
+The version string (`cce.attribution-rules@12`) names the rule semantics and every artifact carries
 it: span ids (so a span id from another version never matches), the annotation evidence
-(`cce.attribution-rules@11:rule:<id>`), the rows of review samples and the rows of the review
-ledger. When the rules or the gate change meaning the version is bumped (`@11` lets git-history
+(`cce.attribution-rules@12:rule:<id>`), the rows of review samples and the rows of the review
+ledger. When the rules or the gate change meaning the version is bumped (`@12` files a chat message marked `meta.from_me: false` as `third_party` (rule `other_participant`); `@11` lets git-history
 hints decide a document's origin, see [Git history hints](#git-history-hints); they only remove
 owner credit; `@10` extends the
 document path conventions, see [Document path conventions](#document-path-conventions); it only
@@ -527,20 +527,21 @@ so no higher rule can lose a character to an owner claim.
 
 | # | Rule id | Class | Decides |
 |---|---------|-------|---------|
-| 0 | `third_party_origin` | third_party | every message of a record from a third-party provider: the fetched web pages of the `webcapture` family ([web captures](knowledge-library.md#web-captures)). The stripped, case-folded provider alone decides, including a directly constructed rule input; kind and wing cannot bypass it. It runs before every other rule, whatever the role, channel, typed count, URL or text, so nothing of a saved page is ever `owner` or `agent`. Current semantics are `cce.attribution-rules@11`; earlier review rows remain preserved and are reported as stale |
-| 1 | `agent_family` | agent | assistant, model, tool and system turns of every provider; user turns on a machine channel; provider metadata naming an agent; a coding CLI's subagent prompts and turns that `archive_provenance.classify_user_turn` calls harness text |
-| 2 | `document_origin` | agent | a record whose provenance says an agent produced it (`agent_authored`, `generated_by`, ...), the agent memory and plan families, agent instruction or skill files by file name or folder (base names such as `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `*.mdc`; agent dot-folders; and since `@10` a `skills` folder, `intake/memory`, `TASKS.md` and a file name that holds an AI name, see [Document path conventions](#document-path-conventions)), and for documents, notes and plans a generated-by footer, co-author line or skill frontmatter anywhere in the text |
-| 3 | `inline_injection` | agent | wrapper blocks inside a turn: the archive's injected tags (`system-reminder`, `local-command-*`, ...), `command-name`, `command-message`, `command-args`, tool-result and attachment blocks. Same-name tags nest (a depth counter), quoted attribute values may hold angle brackets, and an unclosed block runs to the end |
-| 4 | `typed_remainder` | agent | on a user turn of the `typed` channel, the text after the first `typed_chars` characters |
-| 5 | `code` | third_party | fenced code blocks and indented code (two or more indented lines after a blank line) |
-| 6 | `quote` | third_party | markdown blockquote lines (and the lazy continuation lines that follow one), passages of 40 or more characters inside matching quotation marks, and pasted-content wrappers |
-| 7 | `log_trace` | agent | timestamped log lines, Python tracebacks, stack traces (an exception header with its frame, or two frames, even at two lines) and runs of three or more tool-output shaped lines |
-| 8 | `pasted_block` | third_party | a pasted email: a `From:`, `To:`, `Subject:` or `Date:` header line that anything follows, two header lines in a row, an original-message or forward marker, or an on-date-wrote line; it runs to the end of the message because its extent cannot be proven. And a markdown table: two or more consecutive lines that each hold two or more pipes (no separator row needed), two or more consecutive lines that each hold the same number of pipes (rows without outer pipes, such as `Name | Cost`), or lines with pipes that include a separator row. Consequence: owner text written after a pasted email in the same message is third party too; put your own words before the paste or in a separate message |
-| 9 | `boilerplate` | third_party | later occurrences of a long text that repeats verbatim after whitespace normalization and with invisible characters deleted |
-| 10 | `pasted_back` | third_party | text a user turn pastes back from an earlier assistant turn of the same conversation (see below) |
-| 11 | `ambiguous` | unknown | a paragraph with an odd number of ASCII double quotes; and a note or document of the owner's own library that states an AI had a hand in it anywhere (see below); and, since `@10`, a whole document whose source path is a `.github` folder, a package bundle internal or a non-prose file ([Document path conventions](#document-path-conventions)) |
-| 12 | `typed_prefix` | owner | the first `typed_chars` characters of a user turn on the `typed` channel |
-| 13 | `note_owner` | owner | the body of a note or document in an authored-library family (Apple Notes, Drive, authored documents) |
+| 0 | `third_party_origin` | third_party | every message of a record from a third-party provider: the fetched web pages of the `webcapture` family ([web captures](knowledge-library.md#web-captures)). The stripped, case-folded provider alone decides, including a directly constructed rule input; kind and wing cannot bypass it. It runs before every other rule, whatever the role, channel, typed count, URL or text, so nothing of a saved page is ever `owner` or `agent`. Current semantics are `cce.attribution-rules@12`; earlier review rows remain preserved and are reported as stale |
+| 1 | `other_participant` | third_party | a chat message its capture marks as sent by someone else: `meta.from_me` is exactly `false` (the Messages capture writes it for every message the owner did not send). A chat capture files every message as a typed `user` turn because the row format has no role for another person, so without this rule the owner rules would claim a friend's words. A missing or non-boolean flag proves nothing and leaves the message to the later rules. Added in `@12` |
+| 2 | `agent_family` | agent | assistant, model, tool and system turns of every provider; user turns on a machine channel; provider metadata naming an agent; a coding CLI's subagent prompts and turns that `archive_provenance.classify_user_turn` calls harness text |
+| 3 | `document_origin` | agent | a record whose provenance says an agent produced it (`agent_authored`, `generated_by`, ...), the agent memory and plan families, agent instruction or skill files by file name or folder (base names such as `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `*.mdc`; agent dot-folders; and since `@10` a `skills` folder, `intake/memory`, `TASKS.md` and a file name that holds an AI name, see [Document path conventions](#document-path-conventions)), and for documents, notes and plans a generated-by footer, co-author line or skill frontmatter anywhere in the text |
+| 4 | `inline_injection` | agent | wrapper blocks inside a turn: the archive's injected tags (`system-reminder`, `local-command-*`, ...), `command-name`, `command-message`, `command-args`, tool-result and attachment blocks. Same-name tags nest (a depth counter), quoted attribute values may hold angle brackets, and an unclosed block runs to the end |
+| 5 | `typed_remainder` | agent | on a user turn of the `typed` channel, the text after the first `typed_chars` characters |
+| 6 | `code` | third_party | fenced code blocks and indented code (two or more indented lines after a blank line) |
+| 7 | `quote` | third_party | markdown blockquote lines (and the lazy continuation lines that follow one), passages of 40 or more characters inside matching quotation marks, and pasted-content wrappers |
+| 8 | `log_trace` | agent | timestamped log lines, Python tracebacks, stack traces (an exception header with its frame, or two frames, even at two lines) and runs of three or more tool-output shaped lines |
+| 9 | `pasted_block` | third_party | a pasted email: a `From:`, `To:`, `Subject:` or `Date:` header line that anything follows, two header lines in a row, an original-message or forward marker, or an on-date-wrote line; it runs to the end of the message because its extent cannot be proven. And a markdown table: two or more consecutive lines that each hold two or more pipes (no separator row needed), two or more consecutive lines that each hold the same number of pipes (rows without outer pipes, such as `Name | Cost`), or lines with pipes that include a separator row. Consequence: owner text written after a pasted email in the same message is third party too; put your own words before the paste or in a separate message |
+| 10 | `boilerplate` | third_party | later occurrences of a long text that repeats verbatim after whitespace normalization and with invisible characters deleted |
+| 11 | `pasted_back` | third_party | text a user turn pastes back from an earlier assistant turn of the same conversation (see below) |
+| 12 | `ambiguous` | unknown | a paragraph with an odd number of ASCII double quotes; and a note or document of the owner's own library that states an AI had a hand in it anywhere (see below); and, since `@10`, a whole document whose source path is a `.github` folder, a package bundle internal or a non-prose file ([Document path conventions](#document-path-conventions)) |
+| 13 | `typed_prefix` | owner | the first `typed_chars` characters of a user turn on the `typed` channel |
+| 14 | `note_owner` | owner | the body of a note or document in an authored-library family (Apple Notes, Drive, authored documents) |
 | - | `unattributed` | unknown | everything left over |
 
 Rules 4 and 12 apply only when the record states `typed_chars` and not to an authored family,
@@ -834,7 +835,7 @@ already reads: `source` is the exact canonical reference without offsets and `at
 `cce.span-attribution.v1` annotation whose spans are the non-unknown spans (uncovered text is
 unknown by the contract). Messages whose id is empty or not unique in their sequence cannot be
 referenced exactly and are counted, not annotated. The file holds offsets, ids and evidence
-(`cce.attribution-rules@11:rule:<id>`, `stratum:<S|M|L>`, `span:<id>`, and `owner_verdict:<verdict>`
+(`cce.attribution-rules@12:rule:<id>`, `stratum:<S|M|L>`, `span:<id>`, and `owner_verdict:<verdict>`
 for a span the owner answered), no message text. A span the owner answered also carries
 `owner_verdict` as a key of its own. Owner spans carry `--owner-id` as `author_id`; without it no
 span can reach a strict profile.
