@@ -53,7 +53,7 @@ from .attribution import ATTRIBUTION_SCHEMA, text_digest
 if TYPE_CHECKING:
     from .origin_hints import OriginHints
 
-RULES_VERSION = "cce.attribution-rules@11"
+RULES_VERSION = "cce.attribution-rules@12"
 
 OWNER = "owner"
 AGENT = "agent"
@@ -418,6 +418,19 @@ def rule_third_party_origin(context: MessageContext) -> list[Claim]:
     character of it."""
     origin = context.record.third_party_origin or third_party_origin_of(context.record.provider)
     return [(0, len(context.text), f"origin={origin}")] if origin else []
+
+
+def rule_other_participant(context: MessageContext) -> list[Claim]:
+    """A message its capture marks as sent by another participant (`meta.from_me` is exactly
+    `false`, as a Messages capture writes it) is that person's text. A chat capture has no role
+    for another human, so it files every message as a typed `user` turn; without this rule the
+    owner rules would claim a friend's words. Only the literal `false` counts: a missing or
+    malformed flag proves nothing and leaves the message to the later rules."""
+    return (
+        [(0, len(context.text), "meta.from_me=false")]
+        if context.meta.get("from_me") is False
+        else []
+    )
 
 
 # --- i: agent families -----------------------------------------------------------------------
@@ -1653,6 +1666,12 @@ RULES: tuple[Rule, ...] = (
         THIRD_PARTY,
         "a record from a third-party family (a fetched web page): all of it, never owner",
         rule_third_party_origin,
+    ),
+    Rule(
+        "other_participant",
+        THIRD_PARTY,
+        "a chat message the capture marks as sent by someone else (meta.from_me is false)",
+        rule_other_participant,
     ),
     Rule("agent_family", AGENT, "assistant, model, tool and harness turns", rule_agent_family),
     Rule(

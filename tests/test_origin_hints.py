@@ -70,7 +70,7 @@ def match(hints: OriginHints, source: str, key: str = "source_file") -> str | No
 
 
 def test_the_rules_version_names_the_hint_semantics() -> None:
-    assert RULES_VERSION == "cce.attribution-rules@11"
+    assert RULES_VERSION == "cce.attribution-rules@12"
 
 
 # --- loading and validation ---------------------------------------------------------------------
@@ -408,7 +408,7 @@ def test_a_third_party_family_stays_third_party() -> None:
 
 
 def test_the_rule_set_is_unchanged_apart_from_the_version() -> None:
-    assert attribution_rules.RULES_VERSION.endswith("@11")
+    assert attribution_rules.RULES_VERSION.endswith("@12")
     assert "git:agent-commits" in attribution_rules.GIT_AGENT_ORIGIN
 
 

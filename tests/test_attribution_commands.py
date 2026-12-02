@@ -148,6 +148,26 @@ def test_report_partitions_every_character_and_every_rule_fires(
                 extra={"wing": "ai", "lane": "web", "body_status": "full"},
             )
         )
+        # One chat message from another person, so the rule for other participants fires too.
+        library.put(
+            Conversation(
+                provider="imessage",
+                source_id="im-" + "c" * 24,
+                title="A chat",
+                kind="chat",
+                messages=[
+                    Message(
+                        role="user",
+                        channel="typed",
+                        id="imessage-friend",
+                        text="Words a friend sent, not the owner's.",
+                        typed_chars=0,
+                        meta={"from_me": False},
+                    )
+                ],
+                extra={"wing": "authored", "lane": "messages", "body_status": "full"},
+            )
+        )
     report = report_of(capsys, library_path)
     total = library_characters(library_path)
     partition = report["partition"]
@@ -2122,6 +2142,7 @@ def test_a_sample_drawn_under_the_previous_rules_version_is_refused(
         "cce.attribution-rules@8",
         "cce.attribution-rules@9",
         "cce.attribution-rules@10",
+        "cce.attribution-rules@11",
     ],
 )
 def test_ledger_rows_from_the_previous_rules_version_are_reported_as_stale(
@@ -2134,7 +2155,7 @@ def test_ledger_rows_from_the_previous_rules_version_are_reported_as_stale(
     ] == ["typed_prefix:S"]
     rewritten = tmp_path / "old-ledger.jsonl"
     rewritten.write_text(
-        ledger.read_text(encoding="utf-8").replace("cce.attribution-rules@11", previous_version),
+        ledger.read_text(encoding="utf-8").replace("cce.attribution-rules@12", previous_version),
         encoding="utf-8",
     )
     report = report_of(capsys, library, "--ledger", rewritten, "--owner-id", "rob")
@@ -2145,7 +2166,7 @@ def test_ledger_rows_from_the_previous_rules_version_are_reported_as_stale(
     )
     assert result["stale_rows"] == result["ledger_rows"] > 100
     assert result["eligible_strata"] == []
-    assert result["rules_version"] == "cce.attribution-rules@11"
+    assert result["rules_version"] == "cce.attribution-rules@12"
 
 
 def test_review_record_rejects_bad_answers_before_writing_anything(

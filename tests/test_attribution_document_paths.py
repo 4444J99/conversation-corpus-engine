@@ -46,7 +46,7 @@ def outcome(source: str | None, text: str = BODY, **kwargs) -> tuple[str, str, s
 def test_the_rules_version_names_the_current_semantics() -> None:
     # @10 added these path conventions; @11 added git-history hints on top (see
     # test_origin_hints.py) without changing them.
-    assert RULES_VERSION == "cce.attribution-rules@11"
+    assert RULES_VERSION == "cce.attribution-rules@12"
 
 
 # --- agent paths: skills, intake memory, TASKS.md, AI names ------------------------------------
