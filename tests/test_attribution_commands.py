@@ -148,6 +148,26 @@ def test_report_partitions_every_character_and_every_rule_fires(
                 extra={"wing": "ai", "lane": "web", "body_status": "full"},
             )
         )
+        # One chat message from another person, so the rule for other participants fires too.
+        library.put(
+            Conversation(
+                provider="imessage",
+                source_id="im-" + "c" * 24,
+                title="A chat",
+                kind="chat",
+                messages=[
+                    Message(
+                        role="user",
+                        channel="typed",
+                        id="imessage-friend",
+                        text="Words a friend sent, not the owner's.",
+                        typed_chars=0,
+                        meta={"from_me": False},
+                    )
+                ],
+                extra={"wing": "authored", "lane": "messages", "body_status": "full"},
+            )
+        )
     report = report_of(capsys, library_path)
     total = library_characters(library_path)
     partition = report["partition"]
