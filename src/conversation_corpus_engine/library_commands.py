@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -913,6 +914,41 @@ def add_library_parser(subparsers: Any) -> Any:
         type=Path,
         help="Git-history origin hints for obsidian-md quote authorship",
     )
+    build_zettel_vault = sub.add_parser(
+        "build-zettel-vault",
+        help="Build a second Wiki Standard v1 vault from library Zettels beyond the main wiki cap",
+        description=(
+            "Projects extracted library Zettels into a second wiki vault (Wiki Standard v1), "
+            "outside the main wiki's 3,000-Zettel cap. Use this to surface the Zettels the main "
+            "wiki cannot hold: run with --max-zettels 0 for all of them. The output is a read-only, "
+            "generated vault; never write into it by hand. Shells out to `wiki build`."
+        ),
+    )
+    common(build_zettel_vault)
+    build_zettel_vault.add_argument(
+        "--zettels-dir",
+        type=Path,
+        required=True,
+        help="Directory of extracted library Zettels (batches/batch-*/notes/zettel or notes/zettel)",
+    )
+    build_zettel_vault.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Second vault output directory, new or an earlier build, outside the zettels dir "
+        "and outside every Git work tree or ignored by it",
+    )
+    build_zettel_vault.add_argument(
+        "--max-zettels",
+        type=int,
+        default=0,
+        help="Maximum Zettels to project into the second vault (0 = unlimited)",
+    )
+    build_zettel_vault.add_argument(
+        "--allow-shrink",
+        action="store_true",
+        help="Let a scope vanish or fall below 50%% of its previous build (refused by default)",
+    )
     export = sub.add_parser(
         "export", help="Write the private reading export, optionally with reviewed Zettel pages"
     )
@@ -1312,6 +1348,39 @@ def _write_envelope_file(path: Path, envelope: dict[str, Any]) -> Path:
     return write_private_json(path, envelope)
 
 
+def _build_zettel_vault_command(args: argparse.Namespace) -> int:
+    """Build a second wiki vault from library Zettels, shelling out to `wiki build`."""
+
+    def _find_wiki() -> str:
+        for candidate in (
+            os.environ.get("DOMUS_WIKI_BIN"),
+            str(Path.home() / ".local" / "bin" / "wiki"),
+            "/usr/local/bin/wiki",
+        ):
+            if candidate and Path(candidate).is_file():
+                return candidate
+        return "wiki"
+
+    wiki = _find_wiki()
+    cmd = [
+        wiki,
+        "build",
+        "--zettels",
+        str(args.zettels_dir),
+        "--max-zettels",
+        str(args.max_zettels),
+        "--no-defaults",
+        "--out",
+        str(args.out),
+    ]
+    if args.allow_shrink:
+        cmd.append("--allow-shrink")
+    proc = subprocess.run(cmd, text=True)
+    if proc.returncode != 0 and proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
 def handle_library(args: argparse.Namespace) -> int:
     try:
         if args.action == "inventory":
@@ -1364,6 +1433,8 @@ def handle_library(args: argparse.Namespace) -> int:
             if args.envelope_out is not None:
                 _no_symlinks(args.envelope_out.expanduser().absolute())
                 require_git_private(args.envelope_out.expanduser().absolute().parent)
+        if args.action == "build-zettel-vault":
+            return _build_zettel_vault_command(args)
         store = configured_store(args.store_root)
         if args.action == "build":
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
