@@ -148,7 +148,7 @@
     "p-retry": "^8.0.0",
     "pdf-parse": "^2.4.5",
     "playwright": "^1.62.1",
-    "ws": "^8.21.3"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@jest/globals": "^30.4.1",
