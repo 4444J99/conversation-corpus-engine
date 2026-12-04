@@ -18,6 +18,13 @@ private text ever entering git.
 - The engine corpus (threads / families / entities) is an analysis layer; it has no reader-facing
   projection and no cross-provider graph.
 
+## Prompt coverage after publication
+
+Check recent registry occurrences against the published library between imports. Start with
+Codex. Return a versioned read location for each exact turn and account for newer or partial
+sessions without rebuilding the library. See the reconciliation command in
+[the knowledge library guide](../../docs/knowledge-library.md).
+
 ## Design
 
 One normalized layer, many emitters. Nothing downstream reads a vendor shape twice.
