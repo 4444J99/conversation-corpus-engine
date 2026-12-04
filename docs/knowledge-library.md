@@ -151,6 +151,25 @@ The manifest is private: it contains local source locations. Native readers reta
 
 To reuse a failed generation whose source ingestion finished, set `resume_generation` to its absolute generation directory and list only supplemental sources in the new manifest. The builder verifies the failed state, source counts, manifest, publication base, database integrity and every normalized object digest. It hash-binds and compacts a new copy, leaving the seed untouched; baseline observations count against the new record budget. The report retains the seed receipt and all coverage findings. Older candidates without a phase marker are explicitly labeled as weaker legacy ingestion evidence. Set measured `limits` in the manifest for the next invocation; a resume never changes global limits or hides the failed attempt.
 
+## Check recent Codex prompts against the published library
+
+To find which registry occurrences can be read from the current generation, run
+`cce library reconcile-codex-prompts --snapshot SNAPSHOT --since YYYY-MM-DD --store-root STORE`.
+Pass the private prompt registry's JSON snapshot with an `occurrences` array. Each Codex row
+supplies its `session_ref` (rollout filename stem, UUID or library UID), ISO `timestamp`
+and hex `content_sha1` of the trimmed prompt. The UTC start date is inclusive. The command
+reads the published generation in place and writes its report to standard output.
+
+A match requires the same session, UTC second, and trimmed typed text in a user message.
+Each library turn can satisfy one occurrence. A matched row includes the arguments for a
+library read. For other rows, `occurrence` points back to the zero-based snapshot row.
+`session_missing` means the UID is absent from this generation. `no_exact_turn` includes
+partial sessions and differences introduced by registry text cleanup. `unresolved_input`
+flags an unrecognizable session, timestamp or digest. Undated rows remain visible.
+The report measures the supplied registry snapshot, which can omit or deduplicate prompts.
+The report includes the snapshot SHA-256 so its row numbers can be checked after a registry refresh.
+Keep the report private alongside that snapshot.
+
 ## Native inventory
 
 `estate_databases` names SQLite inventories of native coding-agent sessions. `cce library inventory` produces one from source roots you declare; nothing is discovered from a home directory and every flag has no default.

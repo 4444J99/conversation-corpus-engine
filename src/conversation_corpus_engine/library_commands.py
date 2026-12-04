@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from .library_export import EXPORT_PROFILES, LEGACY_PROFILE, export_library, ver
 from .library_inventory import DEFAULT_MAX_SECONDS, InventorySources, build_inventory
 from .library_passages import PASSAGE_LIMIT
 from .library_paths import _no_symlinks
+from .library_prompt_coverage import reconcile_codex_prompts
 from .library_read_metadata import MAX_ATTACHMENTS, message_metadata, sequence_attachment_count
 from .library_store import (
     BROAD_QUERY_HINT,
@@ -688,6 +690,17 @@ def add_library_parser(subparsers: Any) -> Any:
         default=DEFAULT_VAULT_PROFILE,
         help="Reading vault written into the generation: none (default, no vault), cards "
         "(one capped card per record) or full (whole records in capped linked parts)",
+    )
+    coverage = sub.add_parser(
+        "reconcile-codex-prompts",
+        help="Check registry prompt occurrences against the published library",
+    )
+    common(coverage)
+    coverage.add_argument(
+        "--snapshot", required=True, type=Path, help="Private registry snapshot JSON"
+    )
+    coverage.add_argument(
+        "--since", required=True, type=date.fromisoformat, help="Inclusive UTC date"
     )
     links = sub.add_parser(
         "browser-links",
@@ -1406,6 +1419,8 @@ def handle_library(args: argparse.Namespace) -> int:
                     )
                     if args.vault_profile == LEGACY_PROFILE:
                         _warn_over_caps(args.out)
+                elif args.action == "reconcile-codex-prompts":
+                    result = reconcile_codex_prompts(library, args.snapshot, args.since)
                 elif args.action == "export-cards":
                     result = export_cards(
                         library, args.out, store_root=store, limit_notes=args.limit_notes
