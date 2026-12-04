@@ -72,7 +72,7 @@ def reconcile_codex_prompts(library: Library, snapshot: Path, since: date) -> di
             not timestamp
             or not ref
             or not isinstance(digest, str)
-            or not re.fullmatch("[0-9a-f]{40}", digest)
+            or not re.fullmatch("[0-9a-fA-F]{40}", digest)
         ):
             row["status"] = "unresolved_input"
             continue
@@ -91,7 +91,7 @@ def reconcile_codex_prompts(library: Library, snapshot: Path, since: date) -> di
         version = library.history(uid)[-1]["version"]
         matches = _indexed_prompts(payload)
         for row in group:
-            digest = data["occurrences"][row["occurrence"]]["content_sha1"]
+            digest = data["occurrences"][row["occurrence"]]["content_sha1"].lower()
             candidates = matches.get((row["timestamp"], digest))
             if candidates:
                 row.update(

@@ -35,6 +35,7 @@ def test_reconcile_occurrences_with_current_typed_turns(tmp_path):
         occurrence("undated", timestamp=""),
         occurrence("on a branch", session_ref=f"codex-{SESSION}"),
     ]
+    rows[0]["content_sha1"] = rows[0]["content_sha1"].upper()
     snapshot.write_text(json.dumps({"occurrences": rows}))
     with Library.create(tmp_path / "library.sqlite") as library:
         record = Conversation(

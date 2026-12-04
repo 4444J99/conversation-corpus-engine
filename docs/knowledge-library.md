@@ -155,8 +155,8 @@ To reuse a failed generation whose source ingestion finished, set `resume_genera
 
 To find which registry occurrences can be read from the current generation, run
 `cce library reconcile-codex-prompts --snapshot SNAPSHOT --since YYYY-MM-DD --store-root STORE`.
-Pass the private prompt registry's JSON snapshot with an `occurrences` array. Each Codex row
-supplies its `session_ref` (rollout filename stem, UUID or library UID), ISO `timestamp`
+Pass the private prompt registry's JSON snapshot with an `occurrences` array. Every row needs a string
+`provider`. Rows with `"provider": "codex"` also supply their `session_ref` (rollout filename stem, UUID or library UID), ISO `timestamp`
 and hex `content_sha1` of the trimmed prompt. The UTC start date is inclusive. The command
 reads the published generation in place and writes its report to standard output.
 
