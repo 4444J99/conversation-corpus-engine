@@ -1102,12 +1102,17 @@ class _DriveExportVerifier:
             if observed[1] != candidate_times[candidate]:
                 return None, {}, "candidate_revision_changed"
             checked[candidate] = observed
-        matches = [candidate for candidate, (digest, _) in checked.items() if digest == doc.sha256]
-        if len(matches) != 1:
-            return None, {}, "identical_candidate_exports" if matches else "no_matching_export"
-        match = matches[0]
-        if checked[match][1] != doc.mtime_ns:
+        same_bytes = [
+            candidate for candidate, (digest, _) in checked.items() if digest == doc.sha256
+        ]
+        if not same_bytes:
+            return None, {}, "no_matching_export"
+        matches = [candidate for candidate in same_bytes if checked[candidate][1] == doc.mtime_ns]
+        if not matches:
             return None, {}, "matching_export_mtime_differs"
+        if len(matches) != 1:
+            return None, {}, "indistinguishable_candidate_exports"
+        match = matches[0]
         return match, proof(match), "verified"
 
 

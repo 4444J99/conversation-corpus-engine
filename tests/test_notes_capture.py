@@ -897,6 +897,7 @@ def test_verified_drive_identity_survives_ordinary_refresh_for_same_export(
         "identical",
         "unavailable",
         "different",
+        "same_bytes_different_time",
         "invalid_id",
         "changed_time",
         "nfc_refused",
@@ -916,7 +917,9 @@ def test_drive_identity_requires_one_match_and_a_complete_candidate_set(
         {
             "Path": body.name,
             "ID": "invalid" if other_result == "invalid_id" else "2OtherSyntheticDriveId",
-            "ModTime": "2025-01-01T00:00:00Z",
+            "ModTime": "2025-01-02T00:00:00Z"
+            if other_result == "same_bytes_different_time"
+            else "2025-01-01T00:00:00Z",
         },
     ]
     if other_result.startswith("nfc"):
@@ -937,6 +940,8 @@ def test_drive_identity_requires_one_match_and_a_complete_candidate_set(
     def hash_for_id(remote, file_id, suffix, directory, timeout):
         if other_result in {"invalid_id", "nfc_refused"}:
             pytest.fail("an incomplete candidate set must not be downloaded")
+        if file_id.startswith("2") and other_result == "same_bytes_different_time":
+            return expected_hash, body.stat().st_mtime_ns + 86_400_000_000_000
         if file_id.startswith("1") or other_result == "identical" or file_id.startswith("3"):
             return expected_hash, body.stat().st_mtime_ns - int(other_result == "changed_time")
         return None if other_result == "unavailable" else ("f" * 64, body.stat().st_mtime_ns)
@@ -946,7 +951,7 @@ def test_drive_identity_requires_one_match_and_a_complete_candidate_set(
         out, google_docs_exports=[root], google_docs_ids=ids, google_docs_verify_remote="demo:"
     )
     row = json.loads((out / "gdocs-index.jsonl").read_text())
-    if other_result == "different":
+    if other_result in {"different", "same_bytes_different_time"}:
         assert row["source_id"] == "1MatchingSyntheticDriveId"
         assert receipt["counts"]["gdocs_with_verified_drive_id"] == 1
     else:
