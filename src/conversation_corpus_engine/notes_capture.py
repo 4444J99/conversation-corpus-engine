@@ -75,6 +75,7 @@ MAX_DRIVE_VERIFICATION_EXPORTS = 24
 DRIVE_VERIFICATION_SECONDS = 480
 DRIVE_EXPORT_SECONDS = 90
 _DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,200}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
 _RCLONE_REMOTE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_. -]*:")
 NOTES_FOLDER = "notes"
 DOCS_FOLDER = "docs"
@@ -841,33 +842,31 @@ def _drive_modification_ns(value: Any) -> int | None:
     return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
 
 
-def _read_drive_id_map(
-    path: Path, counts: Counter[str], findings: list[dict[str, Any]]
-) -> _DriveIdMap:
-    """Drive file ids by export-relative path, from the JSON list `rclone lsjson -R` prints.
-
-    The list is read through a no-follow descriptor within a size bound. Non-Doc files (images,
-    PDFs, spreadsheets, archives) are counted and ignored so their rows do not pollute Doc ID
-    counts. Google Drive shortcuts whose IDs carry `<target_id>\\t<shortcut_id>` resolve to
-    `<target_id>`. A Doc path that two Drive files share is marked ambiguous with its candidate
-    ids preserved, so it gets no automatic id and can be reviewed explicitly.
-    """
+def _read_drive_list(path: Path, label: str, limit: int) -> list[Any]:
     try:
         descriptor = os.open(_absolute(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                raise CaptureRefused("Drive id list is not a regular file")
-            raw = source.read(MAX_ID_LIST_BYTES + 1)
+                raise CaptureRefused(f"{label} is not a regular file")
+            raw = source.read(limit + 1)
     except OSError:
-        raise CaptureRefused("Drive id list could not be read") from None
-    if len(raw) > MAX_ID_LIST_BYTES:
-        raise CaptureRefused("Drive id list is larger than the size bound")
+        raise CaptureRefused(f"{label} could not be read") from None
+    if len(raw) > limit:
+        raise CaptureRefused(f"{label} is larger than the size bound")
     try:
         rows = json.loads(raw)
     except (ValueError, RecursionError):
-        raise CaptureRefused("Drive id list is not valid JSON") from None
+        raise CaptureRefused(f"{label} is not valid JSON") from None
     if not isinstance(rows, list):
-        raise CaptureRefused("Drive id list is not a JSON list")
+        raise CaptureRefused(f"{label} is not a JSON list")
+    return rows
+
+
+def _read_drive_id_map(
+    path: Path, counts: Counter[str], findings: list[dict[str, Any]]
+) -> _DriveIdMap:
+    """Read export-relative Drive IDs and distinguish Docs, shortcuts and collisions."""
+    rows = _read_drive_list(path, "Drive id list", MAX_ID_LIST_BYTES)
     by_path: dict[str, set[str]] = {}
     refused: set[str] = set()
     direct_paths: set[str] = set()
@@ -962,6 +961,33 @@ def read_drive_ids(
     return _read_drive_id_map(path, counts, findings).resolved
 
 
+def _read_candidate_digests(path: Path) -> dict[tuple[str, str], tuple[str, int] | None]:
+    """Read trusted observations from a client which exported each candidate directly by ID."""
+    rows = _read_drive_list(path, "Drive candidate digest list", 16 * 1024)
+    if len(rows) > MAX_DRIVE_VERIFICATION_EXPORTS:
+        raise CaptureRefused("too many Drive candidate digests")
+    result: dict[tuple[str, str], tuple[str, int] | None] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise CaptureRefused("invalid Drive candidate digest row")
+        identity, suffix = row.get("ID"), row.get("Format")
+        digest, modified = row.get("SHA256"), _drive_modification_ns(row.get("ModTime"))
+        if (
+            not isinstance(identity, str)
+            or not _DRIVE_ID.fullmatch(identity)
+            or suffix not in GDOC_SUFFIXES
+            or not isinstance(digest, str)
+            or not _SHA256.fullmatch(digest)
+            or modified is None
+        ):
+            raise CaptureRefused("invalid Drive candidate digest row")
+        key = (identity, suffix)
+        if key in result:
+            raise CaptureRefused("duplicate Drive candidate digest")
+        result[key] = (digest, modified)
+    return result
+
+
 def _drive_export_hash(
     remote: str, file_id: str, suffix: str, destination: Path, timeout: float
 ) -> tuple[str, int] | None:
@@ -1050,7 +1076,7 @@ class _DriveExportVerifier:
             previous = proof(previous_id)
             if self.previous_proofs.get(name) == previous:
                 return previous_id, previous, "verified"
-        if self.remote is None:
+        if self.remote is None and not self.cache:
             return None, {}, "verification_not_available"
 
         suffix = Path(relative).suffix.lower()
@@ -1061,6 +1087,8 @@ class _DriveExportVerifier:
         for key in candidate_keys:
             candidate, _ = key
             if key not in self.cache:
+                if self.remote is None:
+                    return None, {}, "candidate_export_unavailable"
                 timeout = min(DRIVE_EXPORT_SECONDS, self.deadline - time.monotonic())
                 if timeout <= 0:
                     return None, {}, "verification_budget"
@@ -1441,6 +1469,7 @@ def capture_notes_and_docs(
     google_docs_exports: list[Path] | None = None,
     google_docs_ids: Path | None = None,
     google_docs_verify_remote: str | None = None,
+    google_docs_candidate_digests: Path | None = None,
 ) -> dict[str, Any]:
     """Capture Apple Notes and Google documents under ``destination``; return the receipt.
 
@@ -1459,6 +1488,12 @@ def capture_notes_and_docs(
         raise ValueError(
             "Drive verification requires a named rclone remote, exports and an ID list"
         )
+    if google_docs_candidate_digests is not None and (
+        not google_docs_exports or google_docs_ids is None or google_docs_verify_remote is not None
+    ):
+        raise ValueError(
+            "Drive candidate digests require exports and an ID list without a verification remote"
+        )
     if notes_store is None and not drive_roots and not google_docs_exports:
         raise ValueError(
             "choose at least one source: a Notes database, a Drive folder or an exported Docs folder"
@@ -1476,6 +1511,11 @@ def capture_notes_and_docs(
         ):
             raise ValueError("destination overlaps the Notes data; choose a separate folder")
     receipt_path = _prepare_destination(destination)
+    candidate_digests = (
+        _read_candidate_digests(google_docs_candidate_digests)
+        if google_docs_candidate_digests is not None
+        else {}
+    )
     counts: Counter[str] = Counter()
     findings: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
@@ -1519,6 +1559,10 @@ def capture_notes_and_docs(
         ambiguous_paths: set[str] = set()
         found = _collect_google_doc_exports(exports, counts, findings, ambiguous_paths)
         sources.append({"source": "google-docs-export", "roots": len(exports)})
+        if google_docs_candidate_digests is not None:
+            sources.append(
+                {"source": "google-docs-candidate-digests", "candidates": len(candidate_digests)}
+            )
         id_map = _read_drive_id_map(google_docs_ids, counts, findings) if google_docs_ids else None
         previous_ids = {
             row["identifier"]: row["source_id"]
@@ -1534,7 +1578,11 @@ def capture_notes_and_docs(
             if isinstance(row.get("identifier"), str)
         }
         verifier = _DriveExportVerifier(
-            google_docs_verify_remote, destination, previous_ids, previous_proofs
+            google_docs_verify_remote,
+            destination,
+            previous_ids,
+            previous_proofs,
+            cache=candidate_digests,
         )
         current_gdocs, gdoc_index = _write_google_docs(
             found,

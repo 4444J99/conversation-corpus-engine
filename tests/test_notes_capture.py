@@ -813,7 +813,10 @@ def test_ambiguous_doc_records_candidates_and_privacy_safe_finding(tmp_path):
     assert report["findings"] == []
 
 
-def test_verified_drive_identity_survives_ordinary_refresh_for_same_export(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["rclone", "trusted_digests"])
+def test_verified_drive_identity_survives_ordinary_refresh_for_same_export(
+    tmp_path, monkeypatch, mode
+):
     root = tmp_path / "export"
     root.mkdir()
     body = root / "Duplicate.md"
@@ -836,10 +839,30 @@ def test_verified_drive_identity_survives_ordinary_refresh_for_same_export(tmp_p
         return hashlib.sha256(data).hexdigest(), body.stat().st_mtime_ns
 
     monkeypatch.setattr(notes_capture, "_drive_export_hash", hash_for_id, raising=False)
-    first = notes_capture.capture_notes_and_docs(out, **args, google_docs_verify_remote="demo:")
+    if mode == "rclone":
+        first = notes_capture.capture_notes_and_docs(out, **args, google_docs_verify_remote="demo:")
+        expected_fetches = [("demo:", match, ".md"), ("demo:", other, ".md")]
+    else:
+        digests = tmp_path / "candidate-digests.json"
+        digests.write_text(
+            json.dumps(
+                [
+                    {
+                        "ID": item,
+                        "Format": ".md",
+                        "SHA256": hashlib.sha256(content).hexdigest(),
+                        "ModTime": "2025-01-01T00:00:00Z",
+                    }
+                    for item, content in ((match, body.read_bytes()), (other, b"different"))
+                ]
+            )
+        )
+        first = notes_capture.capture_notes_and_docs(
+            out, **args, google_docs_candidate_digests=digests
+        )
+        expected_fetches = []
     assert first["counts"]["gdocs_with_verified_drive_id"] == 1
     assert first["counts"]["gdocs_without_drive_id_ambiguous"] == 0
-    expected_fetches = [("demo:", match, ".md"), ("demo:", other, ".md")]
     assert fetches == expected_fetches
     verified_row = json.loads((out / "gdocs-index.jsonl").read_text())
     assert verified_row["source_id"] == match

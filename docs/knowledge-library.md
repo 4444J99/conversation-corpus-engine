@@ -124,6 +124,15 @@ The pages need the block index (built with the library; `Library.index_blocks`).
 
 The receipt `notes-docs-capture-receipt.json` holds counts, findings by code (never text, titles or addresses) and the `documents` entries to paste into a source manifest. A refresh rewrites only changed files and never deletes: a note whose source left the store stays and is counted as `notes_retained_not_in_source` or `shortcuts_retained_not_in_source`.
 
+
+When an authenticated client other than rclone supplies the candidate exports, use
+`--google-docs-candidate-digests FILE` in place of `--google-docs-verify-remote`.
+The JSON list contains `ID`, `Format` (`.md` or `.txt`), `ModTime` (the Drive
+revision's ISO 8601 timestamp) and `SHA256` (the lowercase hex digest of raw export
+bytes) for each candidate. Supply this trusted input only from exact-ID exports
+whose modification times were confirmed around the export. The same candidate,
+version and local file checks apply, and the candidate bodies do not need to be stored.
+
 ## Source manifest
 
 ```json
