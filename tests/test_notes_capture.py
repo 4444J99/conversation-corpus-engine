@@ -960,6 +960,23 @@ def test_drive_identity_requires_one_match_and_a_complete_candidate_set(
         assert receipt["counts"]["gdocs_with_verified_drive_id"] == 0
 
 
+def test_rclone_copyid_treats_candidate_id_as_a_positional_argument(tmp_path, monkeypatch):
+    data = b"verified export"
+    candidate = "--ignore-checksum"
+
+    def run(argv, **kwargs):
+        assert argv[:3] == ["rclone", "backend", "copyid"]
+        assert argv[-4:-1] == ["--", "demo:", candidate]
+        assert "shell" not in kwargs
+        Path(argv[-1]).write_bytes(data)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(notes_capture.subprocess, "run", run)
+    digest, _ = notes_capture._drive_export_hash("demo:", candidate, ".md", tmp_path, 1)
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_nfc_normalization_and_moved_superseded_status(tmp_path):
     first_root = tmp_path / "export-one"
     first_root.mkdir()

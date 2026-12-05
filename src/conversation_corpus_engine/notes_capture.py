@@ -42,7 +42,6 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -998,20 +997,14 @@ def _drive_export_hash(
         or suffix not in GDOC_SUFFIXES
     ):
         return None
-    rclone = shutil.which("rclone")
-    if not rclone:
-        return None
     with tempfile.TemporaryDirectory(prefix=".drive-identity-", dir=destination) as scratch:
         path = Path(scratch) / f"candidate{suffix}"
         try:
             result = subprocess.run(
                 [
-                    rclone,
+                    "rclone",
                     "backend",
                     "copyid",
-                    remote,
-                    file_id,
-                    str(path),
                     "--drive-export-formats",
                     suffix[1:],
                     "--transfers",
@@ -1030,6 +1023,10 @@ def _drive_export_hash(
                     "45s",
                     "--max-transfer",
                     "9M",
+                    "--",
+                    remote,
+                    file_id,
+                    str(path),
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
