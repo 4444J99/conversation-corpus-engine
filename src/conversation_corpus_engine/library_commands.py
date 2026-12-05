@@ -789,6 +789,20 @@ def add_library_parser(subparsers: Any) -> Any:
         "REMOTE:`; gives each exported Doc its Drive file id, so a Doc the library already holds "
         "from Drive becomes a new revision of that record instead of a second record",
     )
+    drive_verification = capture.add_mutually_exclusive_group()
+    drive_verification.add_argument(
+        "--google-docs-verify-remote",
+        metavar="REMOTE:",
+        help="Read ambiguous exports by Drive ID from a named rclone remote to verify their bytes. "
+        "Requires --google-docs-export and --google-docs-ids.",
+    )
+    drive_verification.add_argument(
+        "--google-docs-candidate-digests",
+        type=Path,
+        metavar="FILE",
+        help="JSON list of digests from independently authenticated exports by exact Drive ID. "
+        "Requires --google-docs-export and --google-docs-ids.",
+    )
     inventory = sub.add_parser(
         "inventory",
         help="Inventory native coding-agent sessions into the database a manifest names under "
@@ -1294,6 +1308,8 @@ def _capture_notes_docs_command(args: argparse.Namespace) -> int:
         drive_roots=args.drive_root,
         google_docs_exports=args.google_docs_export,
         google_docs_ids=args.google_docs_ids,
+        google_docs_verify_remote=args.google_docs_verify_remote,
+        google_docs_candidate_digests=args.google_docs_candidate_digests,
     )
     print(json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True))
     return 0

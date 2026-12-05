@@ -74,3 +74,11 @@ raw export (read-only)
   tracked path.
 - `ruff check` + `ruff format --check`.
 - Real-data run against a multi-provider export in a private store; report denominators.
+
+## Google Docs source identity
+
+Preserve both the document text and its Drive identity when different Docs export to the same
+relative path. Resolve a collision only with a unique direct export that matches the saved bytes
+and modification time. Keep an explanation and the candidate IDs when identity is still ambiguous.
+Verify that a later local capture reuses evidence for the same export and drops it when the file or
+candidate set changes. Keep real-data receipts in the private capture store.

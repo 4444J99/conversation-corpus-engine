@@ -51,6 +51,15 @@ compatibility is pinned to browser tool commit
 `a8dc102ce1fc641d9454f0e3f2a6cf7d6d08d6ce`; no test crawls production pages or establishes
 that a person's saved-page collection is exhaustive.
 
+## Google Drive export identity
+
+Google Drive can export different Docs to the same local path. The optional identity check
+reads each candidate directly by Drive ID and accepts a unique match only when the saved
+file agrees in bytes and modification time and all candidates agree with the revision times
+in the Drive listing. Local refreshes keep the match while the evidence still applies.
+The library checks the captured body against its index before using that Drive ID, so a read
+during an interrupted capture cannot attach the previous identity to a replacement body.
+
 ## Reconciliation of the concurrent follow-up
 
 The original reader PR146 advanced after its first head was incorporated. The follow-up

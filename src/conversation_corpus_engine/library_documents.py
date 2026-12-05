@@ -225,6 +225,7 @@ IDENTITY_PROVIDERS = {"applenotes": "note", "googledrive": "document"}
 MAX_IDENTITY_BYTES = 64 * 1024 * 1024
 MAX_IDENTITY_ROWS = 2_000_000
 _IDENTITY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}")
+_IDENTITY_SHA256 = re.compile(r"[a-f0-9]{64}")
 _IDENTITY_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?:T[0-9:.+\-Z]+)?")
 _IDENTITY_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -270,11 +271,22 @@ def _load_identities(root: Path, name: str, report: dict, source_id: str) -> dic
             provider = row.get("provider")
             identity = row.get("source_id")
             title = row["title"]
+            verified_digest = (
+                row.get("sha256") if row.get("identity_status") == "resolved_by_content" else None
+            )
             # A row without a provider names only a title; with one it names a full identity.
             if (
                 not isinstance(relative, str)
                 or not isinstance(title, str)
                 or (provider is None) != (identity is None)
+                or (
+                    row.get("identity_status") == "resolved_by_content"
+                    and (
+                        provider != "googledrive"
+                        or not isinstance(verified_digest, str)
+                        or not _IDENTITY_SHA256.fullmatch(verified_digest)
+                    )
+                )
                 or (
                     provider is not None
                     and (
@@ -308,6 +320,8 @@ def _load_identities(root: Path, name: str, report: dict, source_id: str) -> dic
             "title": _IDENTITY_CONTROL.sub(" ", title).strip()[:300],
             **stamps,
         }
+        if verified_digest is not None:
+            rows[relative]["identity_sha256"] = verified_digest
         if provider is not None:
             rows[relative].update(
                 provider=provider, source_id=identity, kind=IDENTITY_PROVIDERS[provider]
@@ -827,6 +841,16 @@ def _record(path: Path, root: Path, source: dict, report: dict) -> Conversation 
     if status == "partial":
         report["counts"]["partial"] += 1
         _finding(report, source["id"], relative, coverage_reason)
+    named = source.get("_identities", {}).get(relative)
+    if (
+        named
+        and "identity_sha256" in named
+        and named["identity_sha256"] != provenance.get("source_sha256")
+    ):
+        _finding(report, source["id"], relative, "identity_body_mismatch")
+        file_report.update(status="excluded", reason="identity_body_mismatch")
+        report["counts"]["excluded"] += 1
+        return None
     file_report.update(status=status, reason=coverage_reason)
     report["counts"]["metadata_only" if reason else "ingested"] += 1
     extra = {
@@ -838,7 +862,6 @@ def _record(path: Path, root: Path, source: dict, report: dict) -> Conversation 
         "original_refs": [path.as_uri()],
         "reader_version": READER_VERSION,
     }
-    named = source.get("_identities", {}).get(relative)
     if named and "provider" in named:
         # An identity is reserved when a file actually uses it, so an index row no file selects
         # never blocks another source; a second user falls back to its default identity.

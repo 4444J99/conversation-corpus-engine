@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import sqlite3
@@ -812,6 +813,170 @@ def test_ambiguous_doc_records_candidates_and_privacy_safe_finding(tmp_path):
     assert report["findings"] == []
 
 
+@pytest.mark.parametrize("mode", ["rclone", "trusted_digests"])
+def test_verified_drive_identity_survives_ordinary_refresh_for_same_export(
+    tmp_path, monkeypatch, mode
+):
+    root = tmp_path / "export"
+    root.mkdir()
+    body = root / "Duplicate.md"
+    body.write_bytes(b"saved body\r\n")
+    os.utime(body, (1_735_689_600, 1_735_689_600))
+    match = "1MatchingSyntheticDriveId"
+    other = "2DistinctSyntheticDriveId"
+    candidates = [
+        {"Path": body.name, "ID": item, "ModTime": "2025-01-01T00:00:00Z"}
+        for item in (match, other)
+    ]
+    ids = _ids(tmp_path, candidates)
+    out = tmp_path / "out"
+    args = {"google_docs_exports": [root], "google_docs_ids": ids}
+    fetches = []
+
+    def hash_for_id(remote, file_id, suffix, directory, timeout):
+        fetches.append((remote, file_id, suffix))
+        data = body.read_bytes() if file_id == match else b"different"
+        return hashlib.sha256(data).hexdigest(), body.stat().st_mtime_ns
+
+    monkeypatch.setattr(notes_capture, "_drive_export_hash", hash_for_id, raising=False)
+    if mode == "rclone":
+        first = notes_capture.capture_notes_and_docs(out, **args, google_docs_verify_remote="demo:")
+        expected_fetches = [("demo:", match, ".md"), ("demo:", other, ".md")]
+    else:
+        digests = tmp_path / "candidate-digests.json"
+        digests.write_text(
+            json.dumps(
+                [
+                    {
+                        "ID": item,
+                        "Format": ".md",
+                        "SHA256": hashlib.sha256(content).hexdigest(),
+                        "ModTime": "2025-01-01T00:00:00Z",
+                    }
+                    for item, content in ((match, body.read_bytes()), (other, b"different"))
+                ]
+            )
+        )
+        first = notes_capture.capture_notes_and_docs(
+            out, **args, google_docs_candidate_digests=digests
+        )
+        expected_fetches = []
+    assert first["counts"]["gdocs_with_verified_drive_id"] == 1
+    assert first["counts"]["gdocs_without_drive_id_ambiguous"] == 0
+    assert fetches == expected_fetches
+    verified_row = json.loads((out / "gdocs-index.jsonl").read_text())
+    assert verified_row["source_id"] == match
+    proof = json.loads((out / "gdocs-identity-evidence.jsonl").read_text())
+    assert proof["export_sha256"] == hashlib.sha256(body.read_bytes()).hexdigest()
+    entry = next(e for e in first["manifest_entries"] if e["id"] == "google-docs")
+    report: dict = {}
+    (record,) = iter_documents([entry], report=report)
+    assert record.provider == "googledrive"
+    assert report["findings"] == []
+
+    (out / verified_row["path"]).write_bytes(b"body published before the next index\n")
+    report = {}
+    assert list(iter_documents([entry], report=report)) == []
+    assert [item["code"] for item in report["findings"]] == ["identity_body_mismatch"]
+
+    notes_capture.capture_notes_and_docs(out, **args)
+    assert json.loads((out / "gdocs-index.jsonl").read_text()) == verified_row
+    assert fetches == expected_fetches
+
+    candidates[1]["ModTime"] = "2025-01-02T00:00:00Z"
+    _ids(tmp_path, candidates)
+    receipt = notes_capture.capture_notes_and_docs(out, **args)
+    assert receipt["counts"]["gdocs_without_drive_id_ambiguous"] == 1
+    assert "source_id" not in json.loads((out / "gdocs-index.jsonl").read_text())
+    assert fetches == expected_fetches
+
+
+@pytest.mark.parametrize(
+    "other_result",
+    [
+        "identical",
+        "unavailable",
+        "different",
+        "same_bytes_different_time",
+        "invalid_id",
+        "changed_time",
+        "nfc_refused",
+        "nfc_extra",
+    ],
+)
+def test_drive_identity_requires_one_match_and_a_complete_candidate_set(
+    tmp_path, monkeypatch, other_result
+):
+    root = tmp_path / "export"
+    root.mkdir()
+    body = root / "Caf\u00e9.md"
+    body.write_bytes(b"same bytes")
+    os.utime(body, (1_735_689_600, 1_735_689_600))
+    candidates = [
+        {"Path": body.name, "ID": "1MatchingSyntheticDriveId", "ModTime": "2025-01-01T00:00:00Z"},
+        {
+            "Path": body.name,
+            "ID": "invalid" if other_result == "invalid_id" else "2OtherSyntheticDriveId",
+            "ModTime": "2025-01-02T00:00:00Z"
+            if other_result == "same_bytes_different_time"
+            else "2025-01-01T00:00:00Z",
+        },
+    ]
+    if other_result.startswith("nfc"):
+        candidates.append(
+            {
+                "Path": "Cafe\u0301.md",
+                "ID": "invalid" if other_result == "nfc_refused" else "3ThirdSyntheticDriveId",
+                "ModTime": "2025-01-01T00:00:00Z",
+            }
+        )
+    ids = _ids(
+        tmp_path,
+        candidates,
+    )
+    out = tmp_path / "out"
+    expected_hash = hashlib.sha256(body.read_bytes()).hexdigest()
+
+    def hash_for_id(remote, file_id, suffix, directory, timeout):
+        if other_result in {"invalid_id", "nfc_refused"}:
+            pytest.fail("an incomplete candidate set must not be downloaded")
+        if file_id.startswith("2") and other_result == "same_bytes_different_time":
+            return expected_hash, body.stat().st_mtime_ns + 86_400_000_000_000
+        if file_id.startswith("1") or other_result == "identical" or file_id.startswith("3"):
+            return expected_hash, body.stat().st_mtime_ns - int(other_result == "changed_time")
+        return None if other_result == "unavailable" else ("f" * 64, body.stat().st_mtime_ns)
+
+    monkeypatch.setattr(notes_capture, "_drive_export_hash", hash_for_id, raising=False)
+    receipt = notes_capture.capture_notes_and_docs(
+        out, google_docs_exports=[root], google_docs_ids=ids, google_docs_verify_remote="demo:"
+    )
+    row = json.loads((out / "gdocs-index.jsonl").read_text())
+    if other_result in {"different", "same_bytes_different_time"}:
+        assert row["source_id"] == "1MatchingSyntheticDriveId"
+        assert receipt["counts"]["gdocs_with_verified_drive_id"] == 1
+    else:
+        assert row["identity_status"] == "ambiguous"
+        assert "source_id" not in row
+        assert receipt["counts"]["gdocs_with_verified_drive_id"] == 0
+
+
+def test_rclone_copyid_treats_candidate_id_as_a_positional_argument(tmp_path, monkeypatch):
+    data = b"verified export"
+    candidate = "--ignore-checksum"
+
+    def run(argv, **kwargs):
+        assert argv[:3] == ["rclone", "backend", "copyid"]
+        assert argv[-4:-1] == ["--", "demo:", candidate]
+        assert "shell" not in kwargs
+        Path(argv[-1]).write_bytes(data)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(notes_capture.subprocess, "run", run)
+    digest, _ = notes_capture._drive_export_hash("demo:", candidate, ".md", tmp_path, 1)
+    assert digest == hashlib.sha256(data).hexdigest()
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_nfc_normalization_and_moved_superseded_status(tmp_path):
     first_root = tmp_path / "export-one"
     first_root.mkdir()
@@ -928,8 +1093,8 @@ def test_colliding_nfc_export_paths_withhold_fallback_drive_id(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
     found = {
-        "Caf\u00e9.md": ("Caf\u00e9", "nfc body\n"),
-        "Cafe\u0301.md": ("Cafe\u0301", "nfd body\n"),
+        "Caf\u00e9.md": notes_capture._GoogleDocExport("Caf\u00e9", "nfc body\n", "0" * 64, 0),
+        "Cafe\u0301.md": notes_capture._GoogleDocExport("Cafe\u0301", "nfd body\n", "1" * 64, 0),
     }
     id_map = notes_capture._DriveIdMap(
         resolved={"Caf\u00e9.md": "1CafeDriveId123456"},
