@@ -66,6 +66,7 @@ RECEIPT_NAME = "notes-docs-capture-receipt.json"
 INDEX_NAME = "notes-index.jsonl"
 GDOCS_FOLDER = "gdocs"
 GDOCS_INDEX_NAME = "gdocs-index.jsonl"
+GDOCS_PROOF_NAME = "gdocs-identity-evidence.jsonl"
 MAX_GDOCS = 200_000
 GDOC_SUFFIXES = (".md", ".txt")
 MAX_ID_LIST_BYTES = 64 * 1024 * 1024
@@ -74,7 +75,6 @@ MAX_DRIVE_VERIFICATION_EXPORTS = 24
 DRIVE_VERIFICATION_SECONDS = 480
 DRIVE_EXPORT_SECONDS = 90
 _DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,200}")
-_SHA256 = re.compile(r"[a-f0-9]{64}")
 _RCLONE_REMOTE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_. -]*:")
 NOTES_FOLDER = "notes"
 DOCS_FOLDER = "docs"
@@ -718,7 +718,7 @@ class _GoogleDocExport:
     mtime_ns: int
 
 
-def collect_google_docs(
+def _collect_google_doc_exports(
     roots: list[Path],
     counts: Counter[str],
     findings: list[dict[str, Any]],
@@ -802,6 +802,19 @@ def collect_google_docs(
     return found
 
 
+def collect_google_docs(
+    roots: list[Path],
+    counts: Counter[str],
+    findings: list[dict[str, Any]],
+    ambiguous: set[str] | None = None,
+) -> dict[str, tuple[str, str]]:
+    """Collect cleaned Google Docs titles and text by export-relative path."""
+    return {
+        relative: (doc.title, doc.text)
+        for relative, doc in _collect_google_doc_exports(roots, counts, findings, ambiguous).items()
+    }
+
+
 @dataclass(frozen=True)
 class _DriveIdMap:
     resolved: dict[str, str]
@@ -812,6 +825,20 @@ class _DriveIdMap:
     nfc_ambiguous: dict[str, list[str]]
     nfc_refused: set[str]
     nfc_shortcut_paths: set[str]
+    modification_ns: dict[str, int] = field(default_factory=dict)
+
+
+def _drive_modification_ns(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        modified = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if modified.utcoffset() is None:
+        return None
+    delta = modified - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
 
 
 def _read_drive_id_map(
@@ -845,6 +872,7 @@ def _read_drive_id_map(
     refused: set[str] = set()
     direct_paths: set[str] = set()
     shortcut_candidate_paths: set[str] = set()
+    modification_times: dict[str, set[int | None]] = {}
     for row in rows:
         if not isinstance(row, dict) or row.get("IsDir"):
             continue
@@ -858,6 +886,9 @@ def _read_drive_id_map(
         if isinstance(raw_identity, str) and _DRIVE_ID.fullmatch(raw_identity):
             identity = raw_identity
             direct_paths.add(name)
+            modification_times.setdefault(identity, set()).add(
+                _drive_modification_ns(row.get("ModTime"))
+            )
         elif isinstance(raw_identity, str) and "\t" in raw_identity:
             parts = raw_identity.split("\t")
             if len(parts) == 2 and all(_DRIVE_ID.fullmatch(part) for part in parts):
@@ -916,6 +947,11 @@ def _read_drive_id_map(
         nfc_ambiguous=nfc_ambiguous,
         nfc_refused=nfc_refused_set,
         nfc_shortcut_paths=nfc_shortcut_paths,
+        modification_ns={
+            identity: stamp
+            for identity, stamps in modification_times.items()
+            if len(stamps) == 1 and (stamp := next(iter(stamps))) is not None
+        },
     )
 
 
@@ -930,6 +966,12 @@ def _drive_export_hash(
     remote: str, file_id: str, suffix: str, destination: Path, timeout: float
 ) -> tuple[str, int] | None:
     """Fetch exactly one Drive file into private scratch and keep its digest and timestamp."""
+    if (
+        not _RCLONE_REMOTE.fullmatch(remote)
+        or not _DRIVE_ID.fullmatch(file_id)
+        or suffix not in GDOC_SUFFIXES
+    ):
+        return None
     rclone = shutil.which("rclone")
     if not rclone:
         return None
@@ -953,7 +995,9 @@ def _drive_export_hash(
                     "--retries",
                     "1",
                     "--low-level-retries",
-                    "1",
+                    "4",
+                    "--tpslimit",
+                    "2",
                     "--contimeout",
                     "10s",
                     "--timeout",
@@ -979,35 +1023,38 @@ def _drive_export_hash(
 class _DriveExportVerifier:
     remote: str | None
     destination: Path
-    previous_rows: dict[str, dict[str, Any]]
+    previous_ids: dict[str, str]
+    previous_proofs: dict[str, dict[str, Any]]
     deadline: float = field(default_factory=lambda: time.monotonic() + DRIVE_VERIFICATION_SECONDS)
     remaining: int = MAX_DRIVE_VERIFICATION_EXPORTS
     cache: dict[tuple[str, str], tuple[str, int] | None] = field(default_factory=dict)
+    accepted: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def verify(
-        self, relative: str, name: str, doc: _GoogleDocExport, candidates: list[str]
+        self, relative: str, name: str, doc: _GoogleDocExport, candidate_times: dict[str, int]
     ) -> tuple[str | None, dict[str, Any], str]:
-        if len(candidates) < 2:
-            return None, {}, "incomplete_candidates"
-        evidence_key = {"export_sha256": doc.sha256, "export_mtime_ns": doc.mtime_ns}
-        old = self.previous_rows.get(name, {}).get("identity_evidence")
-        hashes = old.get("candidate_sha256") if isinstance(old, dict) else None
-        if (
-            isinstance(hashes, dict)
-            and set(hashes) == set(candidates)
-            and all(
-                isinstance(value, str) and _SHA256.fullmatch(value) for value in hashes.values()
-            )
-            and all(old.get(key) == value for key, value in evidence_key.items())
-        ):
-            matches = [candidate for candidate in candidates if hashes[candidate] == doc.sha256]
-            if len(matches) == 1:
-                return matches[0], {**evidence_key, "candidate_sha256": hashes}, "verified"
+        snapshot = sorted(candidate_times.items())
+
+        def proof(match: str) -> dict[str, Any]:
+            return {
+                "identifier": name,
+                "export_sha256": doc.sha256,
+                "export_mtime_ns": doc.mtime_ns,
+                "candidate_snapshot_sha256": hashlib.sha256(
+                    json.dumps([snapshot, match], separators=(",", ":")).encode("ascii")
+                ).hexdigest(),
+            }
+
+        previous_id = self.previous_ids.get(name)
+        if previous_id is not None and previous_id in candidate_times:
+            previous = proof(previous_id)
+            if self.previous_proofs.get(name) == previous:
+                return previous_id, previous, "verified"
         if self.remote is None:
             return None, {}, "verification_not_available"
 
         suffix = Path(relative).suffix.lower()
-        candidate_keys = [(candidate, suffix) for candidate in candidates]
+        candidate_keys = [(candidate, suffix) for candidate, _ in snapshot]
         if sum(key not in self.cache for key in candidate_keys) > self.remaining:
             return None, {}, "verification_budget"
         checked: dict[str, tuple[str, int]] = {}
@@ -1024,6 +1071,8 @@ class _DriveExportVerifier:
             observed = self.cache[key]
             if observed is None:
                 return None, {}, "candidate_export_unavailable"
+            if observed[1] != candidate_times[candidate]:
+                return None, {}, "candidate_revision_changed"
             checked[candidate] = observed
         matches = [candidate for candidate, (digest, _) in checked.items() if digest == doc.sha256]
         if len(matches) != 1:
@@ -1031,8 +1080,7 @@ class _DriveExportVerifier:
         match = matches[0]
         if checked[match][1] != doc.mtime_ns:
             return None, {}, "matching_export_mtime_differs"
-        hashes = {candidate: digest for candidate, (digest, _) in checked.items()}
-        return match, {**evidence_key, "candidate_sha256": hashes}, "verified"
+        return match, proof(match), "verified"
 
 
 def _resolve_google_doc_identity(
@@ -1125,14 +1173,20 @@ def _write_google_docs(
         evidence: dict[str, Any] = {}
         if identity_status == "ambiguous" and id_map is not None:
             nfc = unicodedata.normalize("NFC", relative)
-            refused = (
-                relative in id_map.refused
-                if relative in id_map.ambiguous
-                else nfc in id_map.nfc_refused
-            )
-            reason = "incomplete_candidates" if refused else "verification_not_available"
-            if verifier is not None and not refused:
-                identity, evidence, reason = verifier.verify(relative, name, doc, candidate_ids)
+            candidate_ids = id_map.nfc_ambiguous[nfc]
+            if nfc in id_map.nfc_refused or nfc in colliding_nfc_exports:
+                reason = "incomplete_candidates"
+            elif not all(candidate in id_map.modification_ns for candidate in candidate_ids):
+                reason = "candidate_revision_unavailable"
+            elif verifier is not None:
+                identity, evidence, reason = verifier.verify(
+                    relative,
+                    name,
+                    doc,
+                    {candidate: id_map.modification_ns[candidate] for candidate in candidate_ids},
+                )
+            else:
+                reason = "verification_not_available"
             if identity is not None:
                 identity_status = "resolved_by_content"
             else:
@@ -1146,7 +1200,7 @@ def _write_google_docs(
                         verification_reason=reason,
                     )
         if identity is not None:
-            candidate_key = (2 if evidence else int(is_shortcut), relative)
+            candidate_key = (2 if is_shortcut else int(bool(evidence)), relative)
             if identity not in winner_by_id or candidate_key < winner_by_id[identity]:
                 winner_by_id[identity] = candidate_key
         prepared.append(
@@ -1189,6 +1243,8 @@ def _write_google_docs(
             evidence = resolved_evidence
         counts["gdocs_with_drive_id"] += int(identity is not None)
         counts["gdocs_with_verified_drive_id"] += int(bool(evidence))
+        if evidence and verifier is not None:
+            verifier.accepted[name] = evidence
         index.append(
             {
                 "identifier": name,
@@ -1196,8 +1252,11 @@ def _write_google_docs(
                 # read again is a new revision of that record, never a second record.
                 **({"provider": "googledrive", "source_id": identity} if identity else {}),
                 "identity_status": identity_status,
-                **({"candidate_source_ids": candidate_ids} if candidate_ids else {}),
-                **({"identity_evidence": evidence} if evidence else {}),
+                **(
+                    {"candidate_source_ids": candidate_ids}
+                    if candidate_ids and not evidence
+                    else {}
+                ),
                 "path": str(path.relative_to(destination)),
                 "title": _clean_label(title, 300),
                 "folder": _clean_label(
@@ -1350,11 +1409,7 @@ def _merged_index(path: Path, rows: list[dict[str, Any]]) -> bytes:
         if isinstance(provider, str) and isinstance(identity, str):
             # A moved or renamed Doc keeps its Drive id on the current file.
             if (provider, identity) in held:
-                row = {
-                    k: v
-                    for k, v in row.items()
-                    if k not in ("provider", "source_id", "identity_evidence")
-                }
+                row = {k: v for k, v in row.items() if k not in ("provider", "source_id")}
                 if "identity_status" in row or name.startswith(f"{GDOCS_FOLDER}/"):
                     row["identity_status"] = "superseded"
             else:
@@ -1462,15 +1517,25 @@ def capture_notes_and_docs(
     if exports:
         counts.update(dict.fromkeys(_GDOC_COUNTS, 0))
         ambiguous_paths: set[str] = set()
-        found = collect_google_docs(exports, counts, findings, ambiguous_paths)
+        found = _collect_google_doc_exports(exports, counts, findings, ambiguous_paths)
         sources.append({"source": "google-docs-export", "roots": len(exports)})
         id_map = _read_drive_id_map(google_docs_ids, counts, findings) if google_docs_ids else None
-        previous_verified = {
-            row["identifier"]: row
+        previous_ids = {
+            row["identifier"]: row["source_id"]
             for row in _capture_index_rows(destination / GDOCS_INDEX_NAME)
             if row.get("identity_status") == "resolved_by_content"
             and isinstance(row.get("identifier"), str)
+            and isinstance(row.get("source_id"), str)
         }
+        proof_path = destination / GDOCS_PROOF_NAME
+        previous_proofs = {
+            row["identifier"]: row
+            for row in _capture_index_rows(proof_path)
+            if isinstance(row.get("identifier"), str)
+        }
+        verifier = _DriveExportVerifier(
+            google_docs_verify_remote, destination, previous_ids, previous_proofs
+        )
         current_gdocs, gdoc_index = _write_google_docs(
             found,
             destination,
@@ -1478,10 +1543,15 @@ def capture_notes_and_docs(
             id_map=id_map,
             duplicate_export_paths=ambiguous_paths,
             findings=findings,
-            verifier=_DriveExportVerifier(
-                google_docs_verify_remote, destination, previous_verified
-            ),
+            verifier=verifier,
         )
+        if verifier.accepted or proof_path.exists():
+            _write_atomic(
+                proof_path,
+                "".join(
+                    json.dumps(row, sort_keys=True) + "\n" for row in verifier.accepted.values()
+                ).encode("ascii"),
+            )
         entries.append(google_docs_entry(destination))
 
     destination.mkdir(parents=True, exist_ok=True)
