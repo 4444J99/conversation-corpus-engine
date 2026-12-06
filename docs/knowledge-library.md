@@ -177,6 +177,22 @@ library read. For other rows, `occurrence` points back to the zero-based snapsho
 `session_missing` means the UID is absent from this generation. `no_exact_turn` includes
 partial sessions and differences introduced by registry text cleanup. `unresolved_input`
 flags an unrecognizable session, timestamp or digest. Undated rows remain visible.
+
+Repeat `--native-root DIR` to look for unmatched turns in existing Codex rollout directories,
+such as the live sessions and archived sessions directories. The command checks only matching
+session filenames under these roots, skips symlinks, and verifies the file's primary session
+header and any declared fork ancestry.
+It matches user `response_item` messages to the registry at microsecond timestamp precision
+using the SHA-1 of trimmed text. Multiple input-text blocks are joined with newlines. Registry
+transformations beyond this can still prevent an exact match. Plain `.jsonl` files are streamed
+with a 16 MiB limit per line. `.jsonl.zst` files have the same line limit plus a 128 MiB source
+limit before and after decompression, and require `zstd`.
+
+`counts` measures published library coverage. `native_counts` summarizes the optional native lookup.
+Only a unique match gets a `native_read` with its path, one-based line number, and SHA-256
+of the original line bytes excluding the line ending. Duplicate candidates are marked
+`ambiguous`. If a candidate file cannot be read and verified, its session is marked
+`source_unverified`. Keep the report private because it contains native source locations.
 The report measures the supplied registry snapshot, which can omit or deduplicate prompts.
 The report includes the snapshot SHA-256 so its row numbers can be checked after a registry refresh.
 Keep the report private alongside that snapshot.

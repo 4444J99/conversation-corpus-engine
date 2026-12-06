@@ -20,7 +20,7 @@ import threading
 import time
 import zlib
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -174,18 +174,19 @@ class _Body:
         return observed
 
 
-def _bytes(path: Path, body: _Body) -> tuple[bytes, str]:
+def read_native_source_bytes(path: Path, limit: int) -> tuple[bytes, str]:
+    """Return bounded decompressed bytes and the digest of the original file."""
     before = path.stat()
-    if before.st_size > body.limit:
+    if before.st_size > limit:
         raise ValueError("source_too_large")
     with path.open("rb") as handle:
-        raw = handle.read(body.limit + 1)
-    if len(raw) > body.limit:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError("source_too_large")
     digest = hashlib.sha256(raw).hexdigest()
     if path.suffix == ".gz":
         with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
-            raw = stream.read(body.limit + 1)
+            raw = stream.read(limit + 1)
     elif path.suffix == ".zst":
         executable = shutil.which("zstd")
         if not executable:
@@ -199,18 +200,18 @@ def _bytes(path: Path, body: _Body) -> tuple[bytes, str]:
             timer.start()
             try:
                 assert process.stdout is not None
-                raw = process.stdout.read(body.limit + 1)
-                if len(raw) > body.limit:
+                raw = process.stdout.read(limit + 1)
+                if len(raw) > limit:
                     process.kill()
                 code = process.wait(timeout=2)
-                if code and len(raw) <= body.limit:
+                if code and len(raw) <= limit:
                     raise ValueError("zstd_decode_failed_or_timeout")
             finally:
                 timer.cancel()
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=2)
-    if len(raw) > body.limit:
+    if len(raw) > limit:
         raise ValueError("source_too_large")
     after = path.stat()
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -229,6 +230,34 @@ def _codex_parents(payload: dict[str, Any]) -> list[str]:
         if isinstance(spawn, dict):
             values.append(spawn.get("parent_thread_id"))
     return list(dict.fromkeys(value for value in values if isinstance(value, str) and value))
+
+
+def validate_codex_headers(
+    headers: Sequence[dict[str, Any]], native_id: str
+) -> tuple[list[str], list[str]]:
+    """Return direct parents and inherited header IDs after verifying the declared lineage."""
+    identities = [header.get("id") or header.get("session_id") for header in headers]
+    if not identities or identities[0] != native_id:
+        raise ValueError("identity_mismatch")
+    if any(not isinstance(identity, str) for identity in identities):
+        raise ValueError("identity_mismatch")
+
+    # A fork may contain inherited headers in any order. Each ancestor is trusted only
+    # through a parent edge declared by a header whose identity has already been verified.
+    edges: dict[str, set[str]] = defaultdict(set)
+    for identity, header in zip(identities, headers, strict=True):
+        edges[identity].update(_codex_parents(header))
+    reachable = {native_id}
+    frontier = [native_id]
+    while frontier:
+        discovered = edges.get(frontier.pop(), set()) - reachable
+        reachable.update(discovered)
+        frontier.extend(discovered)
+
+    inherited = set(identities) - {native_id}
+    if inherited - reachable:
+        raise ValueError("identity_mismatch")
+    return _codex_parents(headers[0]), sorted(inherited)
 
 
 def _codex_event_mirrors(
@@ -329,30 +358,11 @@ def _codex(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) -
         and (payload.get("id") or payload.get("session_id"))
     ]
     if headers:
-        primary = headers[0]
-        primary_id = primary.get("id") or primary.get("session_id")
-        if primary_id != body.native_id:
+        try:
+            parents, inherited = validate_codex_headers(headers, body.native_id)
+        except ValueError:
             body.finding("identity_mismatch", path)
             return
-        # Forks contain inherited session_meta rows. They are accepted only through
-        # parent edges explicitly declared by an already proven native header.
-        allowed = {body.native_id}
-        changed = True
-        while changed:
-            previous = len(allowed)
-            for header in headers:
-                if (header.get("id") or header.get("session_id")) in allowed:
-                    allowed.update(_codex_parents(header))
-            changed = len(allowed) != previous
-        inherited = set()
-        for header in headers:
-            identity = header.get("id") or header.get("session_id")
-            if identity not in allowed:
-                body.finding("identity_mismatch", path)
-                return
-            if identity != body.native_id:
-                inherited.add(identity)
-        parents = _codex_parents(primary)
         if parents:
             body.parent = parents[0]
         body.identity(
@@ -360,9 +370,9 @@ def _codex(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) -
             {
                 "kind": "codex-session",
                 "inventory_id": body.native_id,
-                "primary_id": primary_id,
+                "primary_id": body.native_id,
                 "declared_parent_ids": parents,
-                "inherited_ids": sorted(inherited),
+                "inherited_ids": inherited,
             },
         )
     event_mirrors, response_locations = _codex_event_mirrors(records, path)
@@ -954,7 +964,7 @@ def _read_source(
         ):
             body.finding("unsupported_source_format", path)
             return
-        raw, digest = _bytes(path, body)
+        raw, digest = read_native_source_bytes(path, body.limit)
         observation.update(sha256=digest, hash_scope="source-file", size_bytes=path.stat().st_size)
         text = raw.decode("utf-8")
         base_suffix = path.with_suffix("").suffix if path.suffix in {".gz", ".zst"} else path.suffix

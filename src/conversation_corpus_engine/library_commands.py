@@ -702,6 +702,13 @@ def add_library_parser(subparsers: Any) -> Any:
     coverage.add_argument(
         "--since", required=True, type=date.fromisoformat, help="Inclusive UTC date"
     )
+    coverage.add_argument(
+        "--native-root",
+        action="append",
+        type=Path,
+        default=[],
+        help="Search this private Codex rollout directory for missing turns (repeatable)",
+    )
     links = sub.add_parser(
         "browser-links",
         help="Export the browser-state canonical links as one note per URL for a documents root",
@@ -1436,7 +1443,9 @@ def handle_library(args: argparse.Namespace) -> int:
                     if args.vault_profile == LEGACY_PROFILE:
                         _warn_over_caps(args.out)
                 elif args.action == "reconcile-codex-prompts":
-                    result = reconcile_codex_prompts(library, args.snapshot, args.since)
+                    result = reconcile_codex_prompts(
+                        library, args.snapshot, args.since, native_roots=args.native_root
+                    )
                 elif args.action == "export-cards":
                     result = export_cards(
                         library, args.out, store_root=store, limit_notes=args.limit_notes
