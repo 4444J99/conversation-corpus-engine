@@ -174,18 +174,19 @@ class _Body:
         return observed
 
 
-def _bytes(path: Path, body: _Body) -> tuple[bytes, str]:
+def read_native_source_bytes(path: Path, limit: int) -> tuple[bytes, str]:
+    """Return bounded decompressed bytes and the digest of the original file."""
     before = path.stat()
-    if before.st_size > body.limit:
+    if before.st_size > limit:
         raise ValueError("source_too_large")
     with path.open("rb") as handle:
-        raw = handle.read(body.limit + 1)
-    if len(raw) > body.limit:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError("source_too_large")
     digest = hashlib.sha256(raw).hexdigest()
     if path.suffix == ".gz":
         with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
-            raw = stream.read(body.limit + 1)
+            raw = stream.read(limit + 1)
     elif path.suffix == ".zst":
         executable = shutil.which("zstd")
         if not executable:
@@ -199,18 +200,18 @@ def _bytes(path: Path, body: _Body) -> tuple[bytes, str]:
             timer.start()
             try:
                 assert process.stdout is not None
-                raw = process.stdout.read(body.limit + 1)
-                if len(raw) > body.limit:
+                raw = process.stdout.read(limit + 1)
+                if len(raw) > limit:
                     process.kill()
                 code = process.wait(timeout=2)
-                if code and len(raw) <= body.limit:
+                if code and len(raw) <= limit:
                     raise ValueError("zstd_decode_failed_or_timeout")
             finally:
                 timer.cancel()
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=2)
-    if len(raw) > body.limit:
+    if len(raw) > limit:
         raise ValueError("source_too_large")
     after = path.stat()
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -954,7 +955,7 @@ def _read_source(
         ):
             body.finding("unsupported_source_format", path)
             return
-        raw, digest = _bytes(path, body)
+        raw, digest = read_native_source_bytes(path, body.limit)
         observation.update(sha256=digest, hash_scope="source-file", size_bytes=path.stat().st_size)
         text = raw.decode("utf-8")
         base_suffix = path.with_suffix("").suffix if path.suffix in {".gz", ".zst"} else path.suffix

@@ -6,20 +6,20 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict, deque
+from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from .archive_model import stable_uid, to_iso
+from .library_codex_native_prompts import (
+    SESSION_REF,
+    PromptKey,
+    locate_native_prompts,
+    native_timestamp,
+)
 from .library_read_metadata import message_metadata
 from .library_store import Library
-
-_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-_SESSION = re.compile(
-    rf"(?:codex-|rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-)?"
-    rf"({_UUID})(?:\.jsonl(?:\.zst)?)?",
-    re.IGNORECASE,
-)
 
 
 def _indexed_prompts(payload: dict[str, Any]) -> dict[tuple[str, str], deque[dict[str, Any]]]:
@@ -41,7 +41,9 @@ def _indexed_prompts(payload: dict[str, Any]) -> dict[tuple[str, str], deque[dic
     return matches
 
 
-def reconcile_codex_prompts(library: Library, snapshot: Path, since: date) -> dict[str, Any]:
+def reconcile_codex_prompts(
+    library: Library, snapshot: Path, since: date, *, native_roots: Sequence[Path] = ()
+) -> dict[str, Any]:
     """Consume each matching turn at most once, keeping only one library record in memory."""
     raw = snapshot.read_bytes()
     fingerprint = hashlib.sha256(raw).hexdigest()
@@ -66,7 +68,7 @@ def reconcile_codex_prompts(library: Library, snapshot: Path, since: date) -> di
         if isinstance(registry_id, str) and re.fullmatch(r"codex:[0-9a-f]{16}", registry_id):
             row["id"] = registry_id
         rows.append(row)
-        ref = _SESSION.fullmatch(str(item.get("session_ref", "")))
+        ref = SESSION_REF.fullmatch(str(item.get("session_ref", "")))
         digest = item.get("content_sha1")
         if (
             not timestamp
@@ -100,7 +102,7 @@ def reconcile_codex_prompts(library: Library, snapshot: Path, since: date) -> di
             else:
                 row["status"] = "no_exact_turn"
 
-    return {
+    report = {
         "schema": "cce.codex-prompt-coverage.v1",
         "generation": library.path.parent.name,
         "snapshot_sha256": fingerprint,
@@ -109,3 +111,45 @@ def reconcile_codex_prompts(library: Library, snapshot: Path, since: date) -> di
         "counts": dict(Counter(row["status"] for row in rows)),
         "occurrences": rows,
     }
+    if native_roots:
+        report["native_counts"] = _locate_missing_prompts(
+            grouped, data["occurrences"], native_roots
+        )
+    return report
+
+
+def _locate_missing_prompts(
+    grouped: dict[str, list[dict[str, Any]]],
+    occurrences: list[dict[str, Any]],
+    roots: Sequence[Path],
+) -> dict[str, int]:
+    targets: dict[str, set[PromptKey]] = defaultdict(set)
+    pending: dict[tuple[str, PromptKey], list[dict[str, Any]]] = defaultdict(list)
+    count: Counter[str] = Counter()
+    for uid, group in grouped.items():
+        session = uid.removeprefix("codex-")
+        for row in group:
+            item = occurrences[row["occurrence"]]
+            timestamp = native_timestamp(item["timestamp"])
+            if timestamp is None:
+                if row["status"] != "matched":
+                    row["native_status"] = "invalid_timestamp"
+                    count["invalid_timestamp"] += 1
+                continue
+            key = timestamp, item["content_sha1"].lower()
+            pending[session, key].append(row)
+            if row["status"] != "matched":
+                targets[session].add(key)
+
+    located = locate_native_prompts(roots, targets)
+    for (session, key), group in pending.items():
+        result = located.get(session, {}).get(key)
+        if result is None:
+            continue
+        if len(group) > 1 and result["native_status"] == "located":
+            result = {"native_status": "ambiguous"}
+        for row in group:
+            if row["status"] != "matched":
+                row.update(result)
+                count[result["native_status"]] += 1
+    return dict(count)

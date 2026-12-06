@@ -81,3 +81,113 @@ def test_invalid_snapshot_refused(tmp_path, bad):
     snapshot.write_text(json.dumps(bad))
     with Library.create(tmp_path / "library.sqlite") as library, pytest.raises(ValueError):
         reconcile_codex_prompts(library, snapshot, date(2025, 5, 1))
+
+
+def test_native_prompt_locator_preserves_coverage_and_verifies_exact_response(
+    tmp_path, monkeypatch
+):
+    snapshot = tmp_path / "snapshot.json"
+    stamp = "2025-05-01T00:01:00.123Z"
+    rows = [
+        occurrence("question\nfollow-up", timestamp="2025-04-30T20:01:00.123-04:00"),
+        occurrence("question\nfollow-up", timestamp="2025-05-01T00:01:00.124Z"),
+        occurrence("assistant answer", timestamp=stamp),
+        occurrence("already in library"),
+        occurrence("event mirror", timestamp=stamp),
+    ]
+    snapshot.write_text(json.dumps({"occurrences": rows}))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    source = sessions / rows[0]["session_ref"]
+    header = {"type": "session_meta", "payload": {"id": SESSION}}
+    response = {
+        "timestamp": stamp,
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": " question"},
+                {"type": "input_image", "text": "ignored"},
+                {"type": "input_text", "text": "follow-up "},
+            ],
+        },
+    }
+    answer = {
+        **response,
+        "payload": {"type": "message", "role": "assistant", "content": "assistant answer"},
+    }
+    mirror = {
+        "timestamp": stamp,
+        "type": "event_msg",
+        "payload": {"type": "user_message", "message": "event mirror"},
+    }
+    lines = [json.dumps(event).encode() for event in (header, response, answer, mirror)]
+    lines[1] += b" "  # Hash the source bytes, without reserializing the event.
+    source.write_bytes(b"\r\n".join(lines) + b"\r\n")
+    monkeypatch.setattr(
+        "conversation_corpus_engine.library_codex_native_prompts.MAX_COMPRESSED_SOURCE_BYTES", 1
+    )
+    outside = tmp_path / "elsewhere" / source.name
+    outside.parent.mkdir()
+    outside.write_bytes(source.read_bytes())
+    nested = sessions / "ignored"
+    nested.symlink_to(outside.parent, target_is_directory=True)
+    with Library.create(tmp_path / "library.sqlite") as library:
+        library.put(
+            Conversation(
+                provider="codex",
+                source_id=SESSION,
+                title="Example",
+                messages=[Message("user", "already in library", ts=STAMP, channel="typed")],
+            )
+        )
+        baseline = reconcile_codex_prompts(library, snapshot, date(2025, 5, 1))
+        report = reconcile_codex_prompts(
+            library, snapshot, date(2025, 5, 1), native_roots=[sessions, sessions]
+        )
+    assert report["counts"] == baseline["counts"]
+    assert report["native_counts"] == {"located": 1, "no_exact_turn": 3}
+    assert report["occurrences"][0]["native_read"] == {
+        "path": str(source.resolve()),
+        "line": 2,
+        "line_sha256": hashlib.sha256(lines[1]).hexdigest(),
+    }
+    assert report["occurrences"][3] == baseline["occurrences"][3]
+    assert b"follow-up" not in json.dumps(report).encode()
+
+
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("no_source", "source_missing"),
+        ("wrong_session", "source_unverified"),
+        ("duplicate_lines", "ambiguous"),
+        ("duplicate_occurrences", "ambiguous"),
+    ],
+)
+def test_native_prompt_locator_leaves_unverified_coordinates_unset(tmp_path, case, status):
+    snapshot = tmp_path / "snapshot.json"
+    row = occurrence("question")
+    rows = [row, row] if case == "duplicate_occurrences" else [row]
+    snapshot.write_text(json.dumps({"occurrences": rows}))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    if case != "no_source":
+        header = {
+            "type": "session_meta",
+            "payload": {"id": "other" if case == "wrong_session" else SESSION},
+        }
+        turn = {
+            "type": "response_item",
+            "timestamp": STAMP,
+            "payload": {"type": "message", "role": "user", "content": "question"},
+        }
+        events = [header, turn, turn] if case == "duplicate_lines" else [header, turn]
+        (sessions / row["session_ref"]).write_text("\n".join(map(json.dumps, events)) + "\n")
+    with Library.create(tmp_path / "library.sqlite") as library:
+        report = reconcile_codex_prompts(
+            library, snapshot, date(2025, 5, 1), native_roots=[sessions]
+        )
+    assert report["native_counts"] == {status: len(rows)}
+    assert all("native_read" not in row for row in report["occurrences"])
