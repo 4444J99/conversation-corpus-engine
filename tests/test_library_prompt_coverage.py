@@ -1,6 +1,7 @@
 import hashlib
 import json
 from datetime import date
+from subprocess import TimeoutExpired
 
 import pytest
 
@@ -130,6 +131,10 @@ def test_native_prompt_locator_preserves_coverage_and_verifies_exact_response(
     monkeypatch.setattr(
         "conversation_corpus_engine.library_codex_native_prompts.MAX_COMPRESSED_SOURCE_BYTES", 1
     )
+    monkeypatch.setattr(
+        "conversation_corpus_engine.library_codex_native_prompts.MAX_LINE_BYTES",
+        max(map(len, lines)) + len(b"\r\n"),
+    )
     outside = tmp_path / "elsewhere" / source.name
     outside.parent.mkdir()
     outside.write_bytes(source.read_bytes())
@@ -165,11 +170,15 @@ def test_native_prompt_locator_preserves_coverage_and_verifies_exact_response(
         ("no_source", "source_missing"),
         ("wrong_session", "source_unverified"),
         ("unrelated_header", "source_unverified"),
+        ("oversized_line", "source_unverified"),
+        ("compressed_timeout", "source_unverified"),
         ("duplicate_lines", "ambiguous"),
         ("duplicate_occurrences", "ambiguous"),
     ],
 )
-def test_native_prompt_locator_leaves_unverified_coordinates_unset(tmp_path, case, status):
+def test_native_prompt_locator_leaves_unverified_coordinates_unset(
+    tmp_path, monkeypatch, case, status
+):
     snapshot = tmp_path / "snapshot.json"
     row = occurrence("question")
     rows = [row, row] if case == "duplicate_occurrences" else [row]
@@ -188,8 +197,25 @@ def test_native_prompt_locator_leaves_unverified_coordinates_unset(tmp_path, cas
         }
         events = [header, turn, turn] if case == "duplicate_lines" else [header, turn]
         if case == "unrelated_header":
-            events.insert(1, {"type": "session_meta", "payload": {"id": "unrelated"}})
-        (sessions / row["session_ref"]).write_text("\n".join(map(json.dumps, events)) + "\n")
+            events.append({"type": "session_meta", "payload": {"id": "unrelated"}})
+        source = sessions / row["session_ref"]
+        lines = "\n".join(map(json.dumps, events)) + "\n"
+        if case == "oversized_line":
+            monkeypatch.setattr(
+                "conversation_corpus_engine.library_codex_native_prompts.MAX_LINE_BYTES", 256
+            )
+            lines += " " * 256 + "\n"
+        elif case == "compressed_timeout":
+
+            def timeout(*_):
+                raise TimeoutExpired("zstd", 2)
+
+            monkeypatch.setattr(
+                "conversation_corpus_engine.library_codex_native_prompts.read_native_source_bytes",
+                timeout,
+            )
+            source = source.with_suffix(".jsonl.zst")
+        source.write_text(lines)
     with Library.create(tmp_path / "library.sqlite") as library:
         report = reconcile_codex_prompts(
             library, snapshot, date(2025, 5, 1), native_roots=[sessions]

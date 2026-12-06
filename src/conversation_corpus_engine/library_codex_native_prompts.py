@@ -12,6 +12,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from subprocess import SubprocessError
 from typing import Any, BinaryIO
 
 from .library_native import read_native_source_bytes, validate_codex_headers
@@ -177,7 +178,7 @@ def locate_native_prompts(
                         if key in matches
                         else {"native_status": "located", "native_read": locator}
                     )
-            except (OSError, ValueError, EOFError):
+            except (OSError, ValueError, EOFError, SubprocessError):
                 incomplete = True
         fallback = "no_exact_turn" if paths.get(session) else "source_missing"
         results[session] = {
