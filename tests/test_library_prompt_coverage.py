@@ -99,7 +99,9 @@ def test_native_prompt_locator_preserves_coverage_and_verifies_exact_response(
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     source = sessions / rows[0]["session_ref"]
-    header = {"type": "session_meta", "payload": {"id": SESSION}}
+    parent = "00000000-0000-4000-8000-000000000002"
+    header = {"type": "session_meta", "payload": {"id": SESSION, "parent_session_id": parent}}
+    inherited = {"type": "session_meta", "payload": {"id": parent}}
     response = {
         "timestamp": stamp,
         "type": "response_item",
@@ -122,8 +124,8 @@ def test_native_prompt_locator_preserves_coverage_and_verifies_exact_response(
         "type": "event_msg",
         "payload": {"type": "user_message", "message": "event mirror"},
     }
-    lines = [json.dumps(event).encode() for event in (header, response, answer, mirror)]
-    lines[1] += b" "  # Hash the source bytes, without reserializing the event.
+    lines = [json.dumps(event).encode() for event in (header, inherited, response, answer, mirror)]
+    lines[2] += b" "  # Hash the source bytes, without reserializing the event.
     source.write_bytes(b"\r\n".join(lines) + b"\r\n")
     monkeypatch.setattr(
         "conversation_corpus_engine.library_codex_native_prompts.MAX_COMPRESSED_SOURCE_BYTES", 1
@@ -150,8 +152,8 @@ def test_native_prompt_locator_preserves_coverage_and_verifies_exact_response(
     assert report["native_counts"] == {"located": 1, "no_exact_turn": 3}
     assert report["occurrences"][0]["native_read"] == {
         "path": str(source.resolve()),
-        "line": 2,
-        "line_sha256": hashlib.sha256(lines[1]).hexdigest(),
+        "line": 3,
+        "line_sha256": hashlib.sha256(lines[2]).hexdigest(),
     }
     assert report["occurrences"][3] == baseline["occurrences"][3]
     assert b"follow-up" not in json.dumps(report).encode()
@@ -162,6 +164,7 @@ def test_native_prompt_locator_preserves_coverage_and_verifies_exact_response(
     [
         ("no_source", "source_missing"),
         ("wrong_session", "source_unverified"),
+        ("unrelated_header", "source_unverified"),
         ("duplicate_lines", "ambiguous"),
         ("duplicate_occurrences", "ambiguous"),
     ],
@@ -184,6 +187,8 @@ def test_native_prompt_locator_leaves_unverified_coordinates_unset(tmp_path, cas
             "payload": {"type": "message", "role": "user", "content": "question"},
         }
         events = [header, turn, turn] if case == "duplicate_lines" else [header, turn]
+        if case == "unrelated_header":
+            events.insert(1, {"type": "session_meta", "payload": {"id": "unrelated"}})
         (sessions / row["session_ref"]).write_text("\n".join(map(json.dumps, events)) + "\n")
     with Library.create(tmp_path / "library.sqlite") as library:
         report = reconcile_codex_prompts(

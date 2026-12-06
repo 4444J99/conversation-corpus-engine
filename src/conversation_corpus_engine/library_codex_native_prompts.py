@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .library_native import read_native_source_bytes
+from .library_native import read_native_source_bytes, validate_codex_headers
 
 _UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 SESSION_REF = re.compile(
@@ -119,7 +119,8 @@ def _match_lines(
     lines: Iterator[bytes], path: Path, session: str, wanted: set[PromptKey]
 ) -> Iterator[tuple[PromptKey, dict[str, Any]]]:
     timestamps = {timestamp for timestamp, _ in wanted}
-    identified = False
+    headers: list[dict[str, Any]] = []
+    primary_id: str | None = None
     for number, line in enumerate(lines, 1):
         try:
             event = json.loads(line)
@@ -127,12 +128,16 @@ def _match_lines(
             continue
         if not isinstance(event, dict) or not isinstance(payload := event.get("payload"), dict):
             continue
-        if not identified and event.get("type") == "session_meta":
+        if event.get("type") == "session_meta":
             identity = payload.get("id") or payload.get("session_id")
-            if not isinstance(identity, str) or identity.lower() != session:
-                raise ValueError("source_identity_mismatch")
-            identified = True
-        elif identified and event.get("type") == "response_item":
+            if not identity:
+                continue
+            if primary_id is None:
+                if not isinstance(identity, str) or identity.lower() != session:
+                    raise ValueError("source_identity_mismatch")
+                primary_id = identity
+            headers.append(payload)
+        elif primary_id is not None and event.get("type") == "response_item":
             timestamp = native_timestamp(event.get("timestamp"))
             if timestamp is None or timestamp not in timestamps:
                 continue
@@ -149,8 +154,9 @@ def _match_lines(
                             "line_sha256": hashlib.sha256(line_bytes).hexdigest(),
                         },
                     )
-    if not identified:
+    if primary_id is None:
         raise ValueError("source_identity_missing")
+    validate_codex_headers(headers, primary_id)
 
 
 def locate_native_prompts(

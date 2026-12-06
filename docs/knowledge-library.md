@@ -180,7 +180,8 @@ flags an unrecognizable session, timestamp or digest. Undated rows remain visibl
 
 Repeat `--native-root DIR` to look for unmatched turns in existing Codex rollout directories,
 such as the live sessions and archived sessions directories. The command checks only matching
-session filenames under these roots, skips symlinks, and verifies each file's session header.
+session filenames under these roots, skips symlinks, and verifies the file's primary session
+header and any declared fork ancestry.
 It matches user `response_item` messages to the registry at microsecond timestamp precision
 using the SHA-1 of trimmed text. Multiple input-text blocks are joined with newlines. Registry
 transformations beyond this can still prevent an exact match. Plain `.jsonl` files are streamed

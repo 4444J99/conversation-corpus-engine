@@ -20,7 +20,7 @@ import threading
 import time
 import zlib
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -232,6 +232,34 @@ def _codex_parents(payload: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(value for value in values if isinstance(value, str) and value))
 
 
+def validate_codex_headers(
+    headers: Sequence[dict[str, Any]], native_id: str
+) -> tuple[list[str], list[str]]:
+    """Return direct parents and inherited header IDs after verifying the declared lineage."""
+    identities = [header.get("id") or header.get("session_id") for header in headers]
+    if not identities or identities[0] != native_id:
+        raise ValueError("identity_mismatch")
+    if any(not isinstance(identity, str) for identity in identities):
+        raise ValueError("identity_mismatch")
+
+    # A fork may contain inherited headers in any order. Each ancestor is trusted only
+    # through a parent edge declared by a header whose identity has already been verified.
+    edges: dict[str, set[str]] = defaultdict(set)
+    for identity, header in zip(identities, headers, strict=True):
+        edges[identity].update(_codex_parents(header))
+    reachable = {native_id}
+    frontier = [native_id]
+    while frontier:
+        discovered = edges.get(frontier.pop(), set()) - reachable
+        reachable.update(discovered)
+        frontier.extend(discovered)
+
+    inherited = set(identities) - {native_id}
+    if inherited - reachable:
+        raise ValueError("identity_mismatch")
+    return _codex_parents(headers[0]), sorted(inherited)
+
+
 def _codex_event_mirrors(
     records: list[tuple[int, dict[str, Any]]], path: Path
 ) -> tuple[set[int], dict[tuple[int, int], dict[str, str]]]:
@@ -330,30 +358,11 @@ def _codex(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) -
         and (payload.get("id") or payload.get("session_id"))
     ]
     if headers:
-        primary = headers[0]
-        primary_id = primary.get("id") or primary.get("session_id")
-        if primary_id != body.native_id:
+        try:
+            parents, inherited = validate_codex_headers(headers, body.native_id)
+        except ValueError:
             body.finding("identity_mismatch", path)
             return
-        # Forks contain inherited session_meta rows. They are accepted only through
-        # parent edges explicitly declared by an already proven native header.
-        allowed = {body.native_id}
-        changed = True
-        while changed:
-            previous = len(allowed)
-            for header in headers:
-                if (header.get("id") or header.get("session_id")) in allowed:
-                    allowed.update(_codex_parents(header))
-            changed = len(allowed) != previous
-        inherited = set()
-        for header in headers:
-            identity = header.get("id") or header.get("session_id")
-            if identity not in allowed:
-                body.finding("identity_mismatch", path)
-                return
-            if identity != body.native_id:
-                inherited.add(identity)
-        parents = _codex_parents(primary)
         if parents:
             body.parent = parents[0]
         body.identity(
@@ -361,9 +370,9 @@ def _codex(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) -
             {
                 "kind": "codex-session",
                 "inventory_id": body.native_id,
-                "primary_id": primary_id,
+                "primary_id": body.native_id,
                 "declared_parent_ids": parents,
-                "inherited_ids": sorted(inherited),
+                "inherited_ids": inherited,
             },
         )
     event_mirrors, response_locations = _codex_event_mirrors(records, path)
