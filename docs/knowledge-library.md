@@ -108,6 +108,19 @@ The pages need the block index (built with the library; `Library.index_blocks`).
 
 `cce library browser-links --canonical DIR --out DIR` turns the browser-state canonical set (`bookmarks`, `reading-list`, `tabs`, `wikipedia` and, only when named with `--kind history`, `history`) into one plain-text note per normalized URL under `OUT/links/<xx>/pg_<24 hex>.md`, and writes `browser-links-receipt.json` with the `documents` entry that reads it (wing `ai`, lane `support`, kind `document`: not an authored family, so the authorship rules never give the owner credit for a page title). The file name is the same page id a web capture row of that URL carries, so a link note and its captured page text meet on one id. A URL held by several lists or browsers is one note that names them all. Notes carry no export time and no local path, so a refresh rewrites only changed notes and never deletes: a note whose link left the set stays and is counted as `retained_not_in_source`. Rows of the wrong shape, non-http(s) addresses, embedded credentials and a missing list are findings by file and line, never by address. `--min-visits` and `--exclude-host` narrow history. The output directory must be outside every Git work tree or ignored by it, and new or an earlier export. Nothing is fetched and no browser store is read. Declared under `documents`, the notes build, search and publish like any other document.
 
+## Captured text messages
+
+Use the directory of an existing private Messages capture:
+
+```sh
+cce library messages search "project meeting" --capture-root DIR --limit 10
+cce library messages read RECORD_UID MESSAGE_ID --capture-root DIR --limit 4000
+```
+
+Search matches every whitespace-separated term as a case-insensitive substring, returns up to 100 hits with short previews, and sorts them newest first. Use `--who me` or `--who others` to filter by the capture's sent or received marker. A missing marker is returned as `from_me: null`. The marker describes message direction only.
+
+Read takes the record and message IDs from a hit, so insertions elsewhere in that record do not move the result. If a later capture moves the message to another record, search again for its current record ID. Read returns a character slice and the next offset when more text is available. These commands read the capture in place. They work independently of the published generation.
+
 ## Apple Notes and Google Drive capture
 
 `cce library capture-notes-docs --out DIR [--notes-store FILE] [--no-notes] [--drive-root DIR ...] [--google-docs-export DIR ... [--google-docs-ids FILE]]` captures Apple Notes and Drive documents. The default capture reads local application data and never writes to its sources. The output directory must be outside every Git work tree or ignored by it, new or an earlier capture, and may not contain or sit inside a Drive folder, the Notes application's container, or the database it reads. These checks run before any source is opened.

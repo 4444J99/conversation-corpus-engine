@@ -28,6 +28,7 @@ from .library_build import (
 from .library_cards import export_cards, is_card_folder, verify_cards
 from .library_export import EXPORT_PROFILES, LEGACY_PROFILE, export_library, verify_export
 from .library_inventory import DEFAULT_MAX_SECONDS, InventorySources, build_inventory
+from .library_messages import read_message, search_messages
 from .library_passages import PASSAGE_LIMIT
 from .library_paths import _no_symlinks
 from .library_prompt_coverage import reconcile_codex_prompts
@@ -709,6 +710,19 @@ def add_library_parser(subparsers: Any) -> Any:
         default=[],
         help="Search this private Codex rollout directory for missing turns (repeatable)",
     )
+    messages = sub.add_parser("messages", help="Read from a private Messages capture in place")
+    message_actions = messages.add_subparsers(dest="message_action", required=True)
+    message_search = message_actions.add_parser("search", help="Find matching captured messages")
+    message_read = message_actions.add_parser("read", help="Read one captured message by ID")
+    for command in (message_search, message_read):
+        command.add_argument("--capture-root", required=True, type=Path)
+    message_search.add_argument("query")
+    message_search.add_argument("--who", choices=("any", "me", "others"), default="any")
+    message_search.add_argument("--limit", type=int, default=20)
+    message_read.add_argument("uid", help="Capture record UID from search")
+    message_read.add_argument("message_id", help="Message ID from search")
+    message_read.add_argument("--offset", type=int, default=0)
+    message_read.add_argument("--limit", type=int, default=4_000, help="Maximum characters")
     links = sub.add_parser(
         "browser-links",
         help="Export the browser-state canonical links as one note per URL for a documents root",
@@ -1350,6 +1364,23 @@ def _write_envelope_file(path: Path, envelope: dict[str, Any]) -> Path:
 
 def handle_library(args: argparse.Namespace) -> int:
     try:
+        if args.action == "messages":
+            if args.message_action == "search":
+                result = {
+                    "hits": search_messages(
+                        args.capture_root, args.query, who=args.who, limit=args.limit
+                    )
+                }
+            else:
+                result = read_message(
+                    args.capture_root,
+                    args.uid,
+                    args.message_id,
+                    offset=args.offset,
+                    limit=args.limit,
+                )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
         if args.action == "inventory":
             return _inventory_command(args)
         if args.action == "browser-links":
