@@ -45,6 +45,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -619,20 +620,26 @@ def _text_stream(run: _Run, path: Path) -> Iterator[Any]:
 
 def _jsonl_events(run: _Run, family: str, path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
     with _text_stream(run, path) as stream:
-        for number, line in enumerate(stream, 1):
-            if number % 1000 == 0:
-                run.check()
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except (ValueError, RecursionError):
-                _unresolved(run.conn, family, path, f"line/{number}", "invalid_json")
-                continue
-            if not isinstance(event, dict):
-                _unresolved(run.conn, family, path, f"line/{number}", "invalid_event")
-                continue
-            yield number, event
+        yield from _parse_jsonl_events(run, family, path, stream)
+
+
+def _parse_jsonl_events(
+    run: _Run, family: str, path: Path, lines: Iterable[str]
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    for number, line in enumerate(lines, 1):
+        if number % 1000 == 0:
+            run.check()
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            _unresolved(run.conn, family, path, f"line/{number}", "invalid_json")
+            continue
+        if not isinstance(event, dict):
+            _unresolved(run.conn, family, path, f"line/{number}", "invalid_event")
+            continue
+        yield number, event
 
 
 def _connect_readonly(run: _Run, uri: str) -> sqlite3.Connection:
@@ -797,7 +804,7 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
 def _claude(run: _Run, roots: Sequence[Path]) -> None:
     files: list[Path] = []
     for root in _roots(run, "claude", roots):
-        files.extend(_walk_files(run, "claude", root, root, (".jsonl",)))
+        files.extend(_walk_files(run, "claude", root, root, (".jsonl", ".jsonl.zst")))
     for path in _fold(run, "claude", list(dict.fromkeys(files))):
         run.check()
         with _source(run, "claude", path, "file"):
@@ -805,12 +812,22 @@ def _claude(run: _Run, roots: Sequence[Path]) -> None:
 
 
 def _claude_transcript(run: _Run, path: Path) -> None:
+    with _text_stream(run, path) as stream:
+        first = stream.readline()
+        if not first:
+            _artifact(run.conn, "claude", path, "file", "empty_transcript")
+            return
+        events = _parse_jsonl_events(run, "claude", path, chain((first,), stream))
+        _claude_records(run, path, events)
+
+
+def _claude_records(run: _Run, path: Path, events: Iterable[tuple[int, dict[str, Any]]]) -> None:
     conn = run.conn
     identities: dict[str, dict[str, Any]] = {}
     event_types: set[Any] = set()
     event_count = 0
     # A transcript can carry several sessionIds, so the whole file is read.
-    for _, event in _jsonl_events(run, "claude", path):
+    for _, event in events:
         event_types.add(event.get("type"))
         event_count += 1
         session = event.get("sessionId") or event.get("session_id")
@@ -835,10 +852,8 @@ def _claude_transcript(run: _Run, path: Path) -> None:
             if _text(event.get(name)) and target not in metadata:
                 metadata[target] = event[name]
     if not identities:
-        if path.stat().st_size == 0:
-            _artifact(conn, "claude", path, "file", "empty_transcript")
-        elif (
-            path.name == "journal.jsonl"
+        if (
+            path.name in {"journal.jsonl", "journal.jsonl.zst"}
             and event_count
             and event_types <= {"launched", "started", "result", "failed"}
         ):

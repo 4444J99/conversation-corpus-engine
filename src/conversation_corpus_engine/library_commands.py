@@ -844,7 +844,10 @@ def add_library_parser(subparsers: Any) -> Any:
         "or ignored by it); receives session-corpus.db and inventory-receipt.json",
     )
     for flag, help_text in (
-        ("--claude-projects", "Claude Code projects directory (holds <project>/<session>.jsonl)"),
+        (
+            "--claude-projects",
+            "Claude Code projects directory containing .jsonl or .jsonl.zst transcripts",
+        ),
         (
             "--codex-root",
             "Codex home holding sessions/, archived_sessions/ and optionally state_5.sqlite",
