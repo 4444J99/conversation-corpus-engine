@@ -786,6 +786,8 @@ def test_compressed_claude_inventory_reads_parent_and_child_and_classifies_journ
         [claude_event("s", "child work", agentId="a", isSidechain=True)],
     )
     zst(projects / "p" / "job" / "journal.jsonl.zst", [{"type": "launched"}, {"type": "result"}])
+    zst(projects / "empty.jsonl.zst", [])
+    zst(projects / "malformed.jsonl.zst", ["not an event"])
     receipt = run_inventory(tmp_path, claude_projects=[projects])
     records = {r.source_id: r for r in iter_estate(tmp_path / "out" / "session-corpus.db")}
     assert set(records) == {"s", "s/agent/a"}
@@ -794,8 +796,10 @@ def test_compressed_claude_inventory_reads_parent_and_child_and_classifies_journ
         assert records[sid].extra["body_status"] == "full"
         assert [message.text for message in records[sid].messages] == [expected]
     assert {Path(row[0]) for row in observed(tmp_path, "claude")} == {root_path, child_path}
+    assert "invalid_event" in findings(tmp_path, "claude")
     assert receipt["families"]["claude"]["artifacts_by_classification"] == {
-        "agent_execution_journal": 1
+        "agent_execution_journal": 1,
+        "empty_transcript": 1,
     }
 
 
