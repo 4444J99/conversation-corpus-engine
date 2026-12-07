@@ -797,7 +797,7 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
 def _claude(run: _Run, roots: Sequence[Path]) -> None:
     files: list[Path] = []
     for root in _roots(run, "claude", roots):
-        files.extend(_walk_files(run, "claude", root, root, (".jsonl",)))
+        files.extend(_walk_files(run, "claude", root, root, (".jsonl", ".jsonl.zst")))
     for path in _fold(run, "claude", list(dict.fromkeys(files))):
         run.check()
         with _source(run, "claude", path, "file"):
@@ -838,7 +838,7 @@ def _claude_transcript(run: _Run, path: Path) -> None:
         if path.stat().st_size == 0:
             _artifact(conn, "claude", path, "file", "empty_transcript")
         elif (
-            path.name == "journal.jsonl"
+            path.name in {"journal.jsonl", "journal.jsonl.zst"}
             and event_count
             and event_types <= {"launched", "started", "result", "failed"}
         ):
