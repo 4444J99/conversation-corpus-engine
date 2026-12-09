@@ -47,6 +47,7 @@ from .corpus_store import (
     require_write_authorization,
     resolve_configured_corpus_store_root,
 )
+from .library_lease import RefreshInProgress
 from .paths import default_project_root
 
 STAGES = ("ingest", "analyze", "vault", "database", "graph", "site")
@@ -76,6 +77,8 @@ def library_source_folder(library_root: Path) -> Path:
     """
     try:
         database, pointer = archive_read_library.locate(library_root)
+    except RefreshInProgress:
+        raise
     except (OSError, ValueError, KeyError):
         return library_root
     return pointer.parent if pointer is not None else database.parent
@@ -640,6 +643,9 @@ def handle_archive(args: argparse.Namespace) -> int:
             source_overrides=tuple(_overrides(getattr(args, "source", [])).values()),
             read_only=action in READ_ONLY_ACTIONS,
         )
+    except RefreshInProgress as exc:
+        print(f"archive refused: {exc}", file=sys.stderr)
+        return 2
     except CorpusStoreError as exc:
         print(f"archive custody refused: {exc}", file=sys.stderr)
         if isinstance(exc, CorpusStoreUnavailableError):
@@ -684,6 +690,9 @@ def handle_archive(args: argparse.Namespace) -> int:
                 drop_providers=args.drop_providers,
                 rebuild_lineage=args.rebuild_lineage,
             )
+        except RefreshInProgress as exc:
+            print(f"archive refused: {exc}", file=sys.stderr)
+            return 2
         except MergeInputLoss as exc:
             print(f"archive merge refused: {exc}", file=sys.stderr)
             return 2

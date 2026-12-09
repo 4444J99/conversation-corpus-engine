@@ -35,16 +35,20 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .archive_author import HUMAN_CHANNELS
 from .archive_model import Conversation, SourceTracker
 from .archive_provenance import BASIS_KEY, reclassify_typed_turns
+from .library_lease import DIRECTORY, POINTER, RefreshInProgress, generation_store, read_lease
+
+if TYPE_CHECKING:
+    from .library_store import Library
 
 READER = "archive_read_library@3"
-POINTER = "current.json"
 DATABASE = "library.sqlite"
 WRITTEN = "written"
 
@@ -141,38 +145,62 @@ class LibraryNotFound(FileNotFoundError):
     """No published generation at the given root."""
 
 
-def locate(root: Path) -> tuple[Path, Path | None]:
-    """(database, pointer) of a library root: a store folder, a `library-all` folder or a generation.
+def _lease_root(root: Path) -> Path | None:
+    for folder in (root, root / DIRECTORY):
+        if folder.is_dir() and (folder.name == DIRECTORY or (folder / POINTER).is_file()):
+            return folder
+    return generation_store(root)
 
-    A folder holding `current.json` resolves through it to the published generation; a folder
-    holding a store's `library-all` does the same one level down; a generation folder is its own
-    database. The pointer is None for a bare generation.
-    """
-    for pointer in (root / POINTER, root / "library-all" / POINTER):
-        if pointer.is_file():
-            current = json.loads(pointer.read_text(encoding="utf-8"))
-            database = pointer.parent / str(current["generation"]) / DATABASE
-            if database.is_file():
-                return database, pointer
-            raise LibraryNotFound(f"published generation is missing: {database}")
+
+def _locate(root: Path) -> tuple[Path, Path | None, bytes]:
+    for pointer in (root / POINTER, root / DIRECTORY / POINTER):
+        try:
+            pointer_bytes = pointer.read_bytes()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        current = json.loads(pointer_bytes)
+        database = pointer.parent / str(current["generation"]) / DATABASE
+        if database.is_file():
+            return database, pointer, pointer_bytes
+        raise LibraryNotFound(f"published generation is missing: {database}")
     if (root / DATABASE).is_file():
-        return root / DATABASE, None
+        return root / DATABASE, None, b""
     raise LibraryNotFound(f"no knowledge library generation under {root}")
+
+
+def locate(root: Path) -> tuple[Path, Path | None]:
+    """Resolve library paths for discovery. Use open_target to hold the lease while reading."""
+    root = root.expanduser().resolve()
+    lease_root = _lease_root(root)
+    with read_lease(lease_root) if lease_root is not None else nullcontext():
+        database, pointer, _ = _locate(root)
+        return database, pointer
 
 
 def detect(root: Path) -> bool:
     try:
         locate(root)
+    except RefreshInProgress:
+        raise
     except (LibraryNotFound, OSError, ValueError, KeyError):
         return False
     return True
 
 
-def _open(database: Path) -> Any:
-    # Imported here: the library store reaches the archive ingest, which reaches this module.
+def open_target(root: Path) -> tuple[Library, Path, Path | None, bytes]:
+    # The library store reaches the archive ingest, which reaches this module.
     from .library_store import Library  # noqa: PLC0415
 
-    return Library(database)
+    root = root.expanduser().resolve()
+    lease_root = _lease_root(root)
+    with ExitStack() as lease:
+        if lease_root is not None:
+            lease.enter_context(read_lease(lease_root))
+        database, pointer, pointer_bytes = (root, None, b"") if root.is_file() else _locate(root)
+        library = (
+            Library.open_leased(database, lease) if lease_root is not None else Library(database)
+        )
+        return library, database, pointer, pointer_bytes
 
 
 def _rows(library: Any, family: Family) -> list[dict[str, Any]]:
@@ -194,6 +222,16 @@ def _claimed(row: dict[str, Any]) -> bool:
     )
 
 
+def _selected_and_unclaimed(library: Library, family: Family) -> tuple[list[dict[str, Any]], int]:
+    selected = []
+    orphans = 0
+    for row in library.rows():
+        if family.selects(row):
+            selected.append(row)
+        orphans += not _claimed(row)
+    return selected, orphans
+
+
 def unclaimed(root: Path) -> int:
     """Library records that no family reads and no web export covers.
 
@@ -201,16 +239,19 @@ def unclaimed(root: Path) -> int:
     wing or kind of its own, a provider this table never learned). Counting them is what keeps
     such a record from being dropped without a trace: `verify` fails while the count is not 0.
     """
-    database, _ = locate(root)
-    with _open(database) as library:
+    library, _, _, _ = open_target(root)
+    with library:
         return sum(1 for row in library.rows() if not _claimed(row))
 
 
 def expected(root: Path, family: Family) -> dict[str, int]:
     """What the library itself says the family holds: records, messages and empty records."""
-    database, _ = locate(root)
-    with _open(database) as library:
-        rows = _rows(library, family)
+    library, _, _, _ = open_target(root)
+    with library:
+        return _family_counts(_rows(library, family))
+
+
+def _family_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
     return {
         "records": len(rows),
         "messages": sum(int(row["message_count"]) for row in rows),
@@ -220,15 +261,17 @@ def expected(root: Path, family: Family) -> dict[str, int]:
 
 def family_uids(root: Path, family: Family) -> set[str]:
     """Source identities available to a bridge, without loading the conversation bodies."""
-    database, _ = locate(root)
-    with _open(database) as library:
+    library, _, _, _ = open_target(root)
+    with library:
         return {row["uid"] for row in _rows(library, family)}
 
 
 def describe(root: Path, family: Family) -> dict[str, list[str]]:
     """The manifest's account of what a family read and what it left alone."""
-    database, pointer = locate(root)
-    counts = expected(root, family)
+    library, database, pointer, pointer_bytes = open_target(root)
+    with library:
+        rows, orphans = _selected_and_unclaimed(library, family)
+        counts = _family_counts(rows)
     read = [
         f"{counts['records']} library record(s), {counts['messages']} message(s)"
         f" of provider {family.library_provider}"
@@ -236,12 +279,11 @@ def describe(root: Path, family: Family) -> dict[str, list[str]]:
         + (f", kind {'/'.join(sorted(family.kinds))}" if family.kinds else "")
     ]
     if pointer is not None:
-        current = json.loads(pointer.read_text(encoding="utf-8"))
+        current = json.loads(pointer_bytes)
         for key in ("generation", "record_fingerprint", "evidence_fingerprint", "report_sha256"):
             read.append(f"library {key}: {current.get(key)}")
     else:
         read.append(f"library database: {database.parent.name}")
-    orphans = unclaimed(root)
     not_read = (
         [f"{orphans} library record(s) belong to no family and are not read by any provider"]
         if orphans
@@ -299,27 +341,33 @@ def iter_family(root: Path, tracker: SourceTracker, family: Family) -> Iterator[
     `diagnostic:kind-parent-disagreement` count when `session_kind` and `parent_session_id`
     disagree about whether the session is a spawned child.
     """
-    database, pointer = locate(root)
-    database_input = tracker.provenance(database, origin="library_generation")
-    generation: dict[str, Any] = {
-        "generation": database.parent.name,
-        "database_sha256": database_input["source_sha256"],
-        "database_bytes": database_input["source_size_bytes"],
-    }
-    if pointer is not None:
-        tracker.provenance(pointer, origin="library_generation")
-        current = json.loads(pointer.read_text(encoding="utf-8"))
-        for key in ("generation", "record_fingerprint", "evidence_fingerprint", "report_sha256"):
-            if key in current:
-                generation[key] = current[key]
-    tracker.metadata["library_generation"] = generation
-    counts = expected(root, family)
-    tracker.note("library_records", counts["records"])
-    tracker.note("library_messages", counts["messages"])
-    tracker.note("library_empty_records", counts["empty_records"])
-    tracker.note("library_unclaimed", unclaimed(root))
-    with _open(database) as library:
-        for row in _rows(library, family):
+    library, database, pointer, pointer_bytes = open_target(root)
+    with library:
+        database_input = tracker.provenance(database, origin="library_generation")
+        generation: dict[str, Any] = {
+            "generation": database.parent.name,
+            "database_sha256": database_input["source_sha256"],
+            "database_bytes": database_input["source_size_bytes"],
+        }
+        if pointer is not None:
+            tracker.provenance(pointer, origin="library_generation", pinned_bytes=pointer_bytes)
+            current = json.loads(pointer_bytes)
+            for key in (
+                "generation",
+                "record_fingerprint",
+                "evidence_fingerprint",
+                "report_sha256",
+            ):
+                if key in current:
+                    generation[key] = current[key]
+        tracker.metadata["library_generation"] = generation
+        family_rows, orphans = _selected_and_unclaimed(library, family)
+        counts = _family_counts(family_rows)
+        tracker.note("library_records", counts["records"])
+        tracker.note("library_messages", counts["messages"])
+        tracker.note("library_empty_records", counts["empty_records"])
+        tracker.note("library_unclaimed", orphans)
+        for row in family_rows:
             payload = library.record(row["uid"])
             conversation = _convert(row, payload, family)
             conversation.provenance.update(

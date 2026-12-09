@@ -22,7 +22,7 @@ import stat
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
@@ -1688,9 +1688,18 @@ def main():
     require_private_output(parser, arguments.output)
     os.umask(0o077)
     os.nice(10)
+    from conversation_corpus_engine.library_lease import (  # noqa: PLC0415
+        RefreshInProgress,
+        read_generation_lease,
+    )
+
     try:
-        result = package(**vars(arguments))
-    except MissingInput as error:
+        with ExitStack() as leases:
+            leases.enter_context(read_generation_lease(arguments.source))
+            if arguments.agent_entry is not None:
+                leases.enter_context(read_generation_lease(arguments.agent_entry))
+            result = package(**vars(arguments))
+    except (MissingInput, RefreshInProgress) as error:
         print(f"package-obsidian-vault: {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))

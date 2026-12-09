@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from .archive_read_library import locate
+from .archive_read_library import open_target
 from .attribution import attributed_spans, text_digest
 from .attribution_rules import (
     AUTHOR_BY_RULE,
@@ -83,7 +83,7 @@ from .attribution_rules import (
     utc_stamp,
 )
 from .corpus_store import CorpusStoreError, require_git_private
-from .library_build import DIRECTORY, current_generation
+from .library_build import DIRECTORY
 from .library_commands import STORE_ENV, configured_store, open_library
 from .library_store import Library
 from .origin_hints import OriginHints, load_origin_hints
@@ -960,21 +960,10 @@ def add_attribute_parser(library_actions: Any) -> None:
 # --- command handlers ------------------------------------------------------------------------
 
 
-def _database_path(args: argparse.Namespace) -> Path:
-    """Where the library database is, without opening it."""
-    if args.library is not None:
-        path = args.library.expanduser()
-        return path if path.is_file() else locate(path)[0]
-    generation = current_generation(configured_store(args.store_root))
-    if generation is None:
-        raise ValueError("no library generation has been published")
-    return generation / "library.sqlite"
-
-
 def _open_target(args: argparse.Namespace) -> tuple[Library, Path]:
     if args.library is not None:
-        database = _database_path(args)
-        return Library(database), database
+        library, database, _, _ = open_target(args.library)
+        return library, database
     generation, library = open_library(configured_store(args.store_root))
     return library, generation / "library.sqlite"
 
@@ -1411,7 +1400,7 @@ def _why_not_the_draw(shown: list[dict[str, Any]], drawn: list[dict[str, Any]]) 
 
 
 def _check_the_draw(
-    database: Path,
+    library: Library,
     header: Mapping[str, Any],
     rows: list[dict[str, Any]],
     existing: list[dict[str, Any]],
@@ -1431,24 +1420,23 @@ def _check_the_draw(
         exclude_texts=exclude_texts,
     )
     deadline = Deadline(seconds)
-    with Library(database) as library:
-        census = build_census(
-            library,
-            limit_records=None,
-            min_chars=header["repeat_min_chars"],
-            min_occurrences=header["repeat_min_occurrences"],
-            deadline=deadline,
-        )
-        stats, _ = scan(
-            library,
-            census,
-            limit_records=None,
-            deadline=deadline,
-            visit=lambda message, spans: [
-                sampler.offer(span, message.text[span.start : span.end]) for span in spans
-            ],
-            origin_hints=origin_hints,
-        )
+    census = build_census(
+        library,
+        limit_records=None,
+        min_chars=header["repeat_min_chars"],
+        min_occurrences=header["repeat_min_occurrences"],
+        deadline=deadline,
+    )
+    stats, _ = scan(
+        library,
+        census,
+        limit_records=None,
+        deadline=deadline,
+        visit=lambda message, spans: [
+            sampler.offer(span, message.text[span.start : span.end]) for span in spans
+        ],
+        origin_hints=origin_hints,
+    )
     if stats.deadline_reached:
         raise DeadlineReached(
             f"wall deadline of {seconds:g} seconds reached while drawing the sample again "
@@ -1476,7 +1464,19 @@ def _review_record(args: argparse.Namespace) -> int:
                 f"file of its own, or the verdicts would be written into the {flag[2:]} file"
             )
     hints = _origin_hints(args)
-    database = _database_path(args)
+    library, database = _open_target(args)
+    with library:
+        return _record_review(args, library, database, reviewer, reviewed_at, hints)
+
+
+def _record_review(
+    args: argparse.Namespace,
+    library: Library,
+    database: Path,
+    reviewer: str,
+    reviewed_at: str,
+    hints: OriginHints | None,
+) -> int:
     ledger = check_ledger_path(args.ledger, library_roots(args, database))
     sample = parse_sample(args.sample.read_text(encoding="utf-8").split("\n"))
     header = sample.header
@@ -1490,12 +1490,11 @@ def _review_record(args: argparse.Namespace) -> int:
         raise ValueError(
             "this sample was drawn for another owner identity; only that owner can record it"
         )
-    with Library(database) as library:
-        if library_fingerprint(library) != header["library"]:
-            raise ValueError(
-                "this sample was drawn from a different library than the one named here; "
-                "draw a new sample"
-            )
+    if library_fingerprint(library) != header["library"]:
+        raise ValueError(
+            "this sample was drawn from a different library than the one named here; "
+            "draw a new sample"
+        )
     answers = _answers(args.answers, sample)
     # Every row the sample drew is accounted for: a row without a verdict is unsure.
     rows: list[dict[str, Any]] = []
@@ -1533,7 +1532,7 @@ def _review_record(args: argparse.Namespace) -> int:
         if state not in checked:
             # While the ledger is locked (a ledger that does not exist yet has nothing to lock,
             # and is checked before it is created, then again if it changed meanwhile).
-            _check_the_draw(database, header, sample.rows, existing, args.deadline_seconds, hints)
+            _check_the_draw(library, header, sample.rows, existing, args.deadline_seconds, hints)
             checked.add(state)
 
     appended = append_rows(ledger, rows, precondition=drawn_against_this_ledger)

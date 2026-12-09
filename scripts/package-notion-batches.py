@@ -615,18 +615,24 @@ def main() -> int:
     args = parser.parse_args()
     require_private_output(parser, args.output)
     os.nice(10)
+    from conversation_corpus_engine.library_lease import (  # noqa: PLC0415
+        RefreshInProgress,
+        read_generation_lease,
+    )
+
     try:
-        result = package(
-            args.source,
-            args.output,
-            max_entries=args.max_entries,
-            max_batch_bytes=args.max_batch_bytes,
-            max_output_bytes=args.max_output_bytes,
-            max_seconds=args.max_seconds,
-            wrapper=args.wrapper,
-            progress=lambda value: print(json.dumps(value), flush=True),
-        )
-    except MissingInput as error:
+        with read_generation_lease(args.source):
+            result = package(
+                args.source,
+                args.output,
+                max_entries=args.max_entries,
+                max_batch_bytes=args.max_batch_bytes,
+                max_output_bytes=args.max_output_bytes,
+                max_seconds=args.max_seconds,
+                wrapper=args.wrapper,
+                progress=lambda value: print(json.dumps(value), flush=True),
+            )
+    except (MissingInput, RefreshInProgress) as error:
         print(f"package-notion-batches: {error}", file=sys.stderr)
         return 2
     print(

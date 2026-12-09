@@ -502,19 +502,30 @@ class SourceTracker:
             }
 
     def provenance(
-        self, path: Path, *, member: str = "", origin: str | None = None
+        self,
+        path: Path,
+        *,
+        member: str = "",
+        origin: str | None = None,
+        pinned_bytes: bytes | None = None,
     ) -> dict[str, Any]:
         resolved = path.resolve()
         rel = self.relative(path)
         if rel not in self.files_read:
             self.files_read.append(rel)
         if resolved not in self._inputs:
-            digest = sha256_file(path, self._hash_cache)
+            digest = (
+                sha256_file(path, self._hash_cache)
+                if pinned_bytes is None
+                else hashlib.sha256(pinned_bytes).hexdigest()
+            )
             self._hashes[resolved] = digest
             self._inputs[resolved] = {
                 "source_file": rel,
                 "sha256": digest,
-                "size_bytes": resolved.stat().st_size,
+                "size_bytes": resolved.stat().st_size
+                if pinned_bytes is None
+                else len(pinned_bytes),
                 "origin": origin or self.path_origins.get(resolved, self.origin),
             }
         source = self._inputs[resolved]

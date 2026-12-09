@@ -69,6 +69,13 @@ from pathlib import Path
 from typing import Any
 
 from conversation_corpus_engine import library_mcp
+from conversation_corpus_engine.archive_read_library import open_target
+from conversation_corpus_engine.library_lease import (
+    DIRECTORY,
+    RefreshInProgress,
+    read_generation_lease,
+    read_lease,
+)
 from conversation_corpus_engine.library_store import Library
 from conversation_corpus_engine.mcp_server import CceMcpServer
 
@@ -210,7 +217,8 @@ def pinned_library(target: Target) -> Iterator[None]:
     database = target.path
 
     def open_file(_store_root: Path) -> tuple[Path, Library]:
-        return database.parent, Library(database)
+        library, resolved, _, _ = open_target(database)
+        return resolved.parent, library
 
     library_mcp.open_library = open_file
     try:
@@ -247,7 +255,8 @@ def fingerprint(target: Target, *, content: bool) -> dict[str, list[Any]]:
             digest = _sha256(Path(entry.path)) if content and target.hashed(relative) else ""
             entries[relative] = [status.st_size, status.st_mtime_ns, digest]
 
-    walk(root)
+    with read_lease(root / DIRECTORY) if recursive else read_generation_lease(target.path):
+        walk(root)
     return entries
 
 
@@ -614,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return cold_probe(args) if args.cold_probe else benchmark(args)
-    except HarnessError as exc:
+    except (HarnessError, RefreshInProgress) as exc:
         print(f"bench_mcp: {exc}", file=sys.stderr)
         return 2
 

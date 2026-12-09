@@ -58,6 +58,10 @@ EXPORT_PROFILES = (LEGACY_PROFILE, *VAULT_PROFILES)
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _RECEIPTS = {"library.sqlite", "sources.json", "build-state.json"}
 _LATER_RECEIPTS = _RECEIPTS | {"report.json"}
+_GENERATION_SQLITE_SIDECARS = {"library.sqlite-wal", "library.sqlite-shm"}
+_GENERATION_HISTORY_DIR = "history"
+_SNAPSHOT_HISTORY_FILE = re.compile(r"snapshot-[1-9][0-9]*-[0-9a-f]{12}\.json\Z")
+_SNAPSHOT_HISTORY_REL = re.compile(r"history/snapshot-[1-9][0-9]*-[0-9a-f]{12}\.json\Z")
 _LINK = re.compile(r"(?<!!)\[[^\]\n]*\]\(([^)\n]*)\)")
 _CHUNK = 1024 * 1024
 ZETTEL_PAGE_LIMIT = 16 * 1024
@@ -822,14 +826,103 @@ def _load_rows(
     return rows, repeated
 
 
+# A refreshed generation keeps its receipts, its live database (and SQLite sidecars), and the
+# private history of earlier snapshots. Everything else in it is an owned reading derivative.
+REFRESH_KEEP = _LATER_RECEIPTS | _GENERATION_SQLITE_SIDECARS | {_GENERATION_HISTORY_DIR}
+
+
+def _is_generation_dir(destination: Path) -> bool:
+    return (
+        destination.parent.name == "generations" and destination.parent.parent.name == "library-all"
+    )
+
+
+def _is_valid_history_dir(history_dir: Path) -> bool:
+    if history_dir.is_symlink() or not history_dir.is_dir():
+        return False
+    for item in history_dir.iterdir():
+        if (
+            item.is_symlink()
+            or not item.is_file()
+            or not _SNAPSHOT_HISTORY_FILE.fullmatch(item.name)
+        ):
+            return False
+    return True
+
+
+def _is_allowed_existing_entry(destination: Path, entry: Path) -> bool:
+    if entry.is_symlink():
+        return False
+    if _is_generation_dir(destination):
+        if entry.name == _GENERATION_HISTORY_DIR:
+            return _is_valid_history_dir(entry)
+        return entry.is_file() and entry.name in (_LATER_RECEIPTS | _GENERATION_SQLITE_SIDECARS)
+    return entry.is_file() and entry.name in _RECEIPTS
+
+
+def _normalize_existing_permissions(destination: Path) -> None:
+    for entry in destination.iterdir():
+        if entry.is_symlink():
+            raise ValueError(f"generation contains a symlink: {entry.name}")
+        if entry.is_dir():
+            entry.chmod(0o700)
+            for child in entry.rglob("*"):
+                if child.is_symlink():
+                    raise ValueError(
+                        f"generation contains a symlink: {child.relative_to(destination).as_posix()}"
+                    )
+                child.chmod(0o700 if child.is_dir() else 0o600)
+        elif entry.is_file():
+            entry.chmod(0o600)
+
+
 def _require_empty_destination(destination: Path) -> None:
     _no_symlinks(destination)
     if destination.exists():
         if not destination.is_dir():
             raise FileExistsError(destination)
         for entry in destination.iterdir():
-            if entry.name not in _RECEIPTS or entry.is_symlink() or not entry.is_file():
+            if not _is_allowed_existing_entry(destination, entry):
                 raise FileExistsError(f"refusing to replace existing export content: {entry}")
+
+
+def clear_export_files(destination: Path) -> dict[str, int]:
+    """Remove the owned export files of a verified generation before a refresh rewrites them.
+
+    Build and publication refuse unexpected files, so every non-receipt file of a verified
+    generation is a derivative this module wrote; removing it loses no source text. Receipts, the
+    live database with its sidecars, and ``history/`` are kept. The caller must hold the
+    publication lock and have verified the generation first. A symlink or unexpected file under
+    ``history/`` is refused rather than followed or deleted.
+    """
+    destination = _absolute(destination)
+    _no_symlinks(destination)
+    if not destination.is_dir():
+        raise FileNotFoundError(destination)
+    if not _is_generation_dir(destination):
+        raise ValueError(f"refusing to clear files outside a library generation: {destination}")
+    history_dir = destination / _GENERATION_HISTORY_DIR
+    if (history_dir.exists() or history_dir.is_symlink()) and not _is_valid_history_dir(
+        history_dir
+    ):
+        raise ValueError(
+            f"generation contains an unexpected or symlinked history entry: {history_dir}"
+        )
+    removed = bytes_removed = 0
+    for path in sorted(destination.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        relative = path.relative_to(destination)
+        if path.is_symlink():
+            raise ValueError(f"generation contains a symlink: {relative.as_posix()}")
+        if relative.parts[0] in REFRESH_KEEP:
+            continue
+        if path.is_dir():
+            path.rmdir()
+        else:
+            size = path.stat().st_size
+            path.unlink()
+            removed += 1
+            bytes_removed += size
+    return {"files": removed, "bytes": bytes_removed}
 
 
 def _empty_gate(caps: VaultCaps) -> dict[str, Any]:
@@ -878,8 +971,7 @@ def _export_profile(
     )
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination.chmod(0o700)
-    for entry in destination.iterdir():
-        entry.chmod(0o600)
+    _normalize_existing_permissions(destination)
     writer = _Writer(destination, check_callback)
     plan.write(writer.text)
     gate = measure_vault(destination / "vault", caps) if profile != PROFILE_NONE else None
@@ -984,12 +1076,7 @@ def export_library(
     # The exports are the whole library as plaintext, so a directory Git can see is refused here
     # too: the builder authorised its generation the same way, and this covers every other caller.
     require_git_private(destination)
-    if destination.exists():
-        if not destination.is_dir():
-            raise FileExistsError(destination)
-        for entry in destination.iterdir():
-            if entry.name not in _RECEIPTS or entry.is_symlink() or not entry.is_file():
-                raise FileExistsError(f"refusing to replace existing export content: {entry}")
+    _require_empty_destination(destination)
     rows = []
     facets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in library.rows():
@@ -1011,8 +1098,7 @@ def export_library(
     plan = _zettel_plan(library, zettels, rows) if zettels is not None else None
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination.chmod(0o700)
-    for entry in destination.iterdir():
-        entry.chmod(0o600)
+    _normalize_existing_permissions(destination)
     writer = _Writer(destination, check_callback)
     known = {row["uid"] for row in rows}
     for row in rows:
@@ -1301,9 +1387,15 @@ def verify_export(
             problems.append(f"symlink in export: {relative}")
         elif path.is_file():
             existing.add(relative)
+    allowed_unlisted = set(_LATER_RECEIPTS)
+    if _is_generation_dir(destination):
+        allowed_unlisted |= _GENERATION_SQLITE_SIDECARS
+        allowed_unlisted |= {
+            relative for relative in existing if _SNAPSHOT_HISTORY_REL.fullmatch(relative)
+        }
     for relative in sorted(expected - existing):
         problems.append(f"missing export file: {relative}")
-    for relative in sorted(existing - expected - _LATER_RECEIPTS):
+    for relative in sorted(existing - expected - allowed_unlisted):
         problems.append(f"unexpected export file: {relative}")
     if any(problem.startswith("symlink in export:") for problem in problems):
         return problems

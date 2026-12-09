@@ -17,11 +17,12 @@ import time
 import unicodedata
 import zlib
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import Any
+from weakref import finalize
 
 from .archive_database import WORD_RE, fts_terms
 from .archive_model import Conversation, stable_uid
@@ -422,22 +423,48 @@ def _has_finding(findings: Any) -> bool:
 
 
 class Library:
-    def __init__(self, path: Path, *, writable: bool = False) -> None:
+    def __init__(self, path: Path, *, writable: bool = False, immutable: bool = False) -> None:
+        self._read_lease: finalize | None = None
         self.path = path.resolve()
         self.writable = writable
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
         uri = self.path.as_uri() + ("?mode=rw" if writable else "?mode=ro")
+        if immutable:
+            uri += "&immutable=1"
         self.connection = sqlite3.connect(uri, uri=True)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys=ON")
-        self.connection.execute("PRAGMA cache_size=-32768")
-        self._owned_sql_handler: tuple[Any, int] | None = None
-        version = self.connection.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
-        if version is None or version[0] not in {LIBRARY_SCHEMA, LEGACY_LIBRARY_SCHEMA}:
+        try:
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys=ON")
+            self.connection.execute("PRAGMA cache_size=-32768")
+            self._owned_sql_handler: tuple[Any, int] | None = None
+            version = self.connection.execute(
+                "SELECT value FROM meta WHERE key='schema'"
+            ).fetchone()
+            if version is None or version[0] not in {LIBRARY_SCHEMA, LEGACY_LIBRARY_SCHEMA}:
+                raise ValueError("unsupported knowledge library schema")
+            self.schema = version[0]
+        except BaseException:
             self.connection.close()
-            raise ValueError("unsupported knowledge library schema")
-        self.schema = version[0]
+            raise
+
+    @classmethod
+    def open_leased(cls, path: Path, lease: ExitStack) -> Library:
+        """Open a published reader and take ownership of the acquired lease."""
+        path = path.resolve()
+        if not os.access(path.parent, os.W_OK):
+            # SQLite may need to create WAL sidecars even in mode=ro. On a read-only
+            # directory, bypass them only when there are no uncheckpointed WAL bytes.
+            wal = path.with_name(path.name + "-wal")
+            try:
+                has_wal = wal.stat().st_size > 0
+            except FileNotFoundError:
+                has_wal = False
+            library = cls(path) if has_wal else cls(path, immutable=True)
+        else:
+            library = cls(path)
+        library._read_lease = finalize(library, lease.pop_all().close)
+        return library
 
     @classmethod
     def create(
@@ -468,6 +495,9 @@ class Library:
                         original.connection.execute("VACUUM main INTO ?", (str(path),))
                     else:
                         original.connection.backup(connection)
+                        # A refreshed live database uses WAL mode; reset staged copies to DELETE
+                        # so read-only verification of an immutable candidate creates no sidecars.
+                        connection.execute("PRAGMA journal_mode=DELETE")
             if max_bytes is not None:
                 page_size = connection.execute("PRAGMA page_size").fetchone()[0]
                 connection.execute(f"PRAGMA max_page_count={max(1, max_bytes // page_size)}")
@@ -514,6 +544,8 @@ class Library:
 
     def close(self) -> None:
         self.connection.close()
+        if self._read_lease is not None:
+            self._read_lease()
 
     def _write(self) -> None:
         if not self.writable:
@@ -790,6 +822,61 @@ class Library:
     def rows(self) -> Iterator[dict[str, Any]]:
         for row in self.connection.execute("SELECT * FROM records ORDER BY uid"):
             yield dict(row)
+
+    @_bounded_sql
+    def pending_index_uids(self, *, check_callback: Any = None) -> list[str]:
+        """Records whose current revision holds eligible prose but no derived occurrence.
+
+        ``put()`` removes a record's occurrences inside the same transaction that accepts a new
+        revision, so an interrupted incremental refresh leaves exactly those records unindexed.
+        A record with no eligible block legitimately has no occurrence and is not pending. The
+        caller rebuilds the returned set with ``index_blocks(uids=...)``.
+        """
+        pending = []
+        for row in self.connection.execute(
+            "SELECT r.uid FROM records r WHERE NOT EXISTS "
+            "(SELECT 1 FROM occurrences o WHERE o.uid=r.uid) ORDER BY r.uid"
+        ):
+            if check_callback:
+                check_callback()
+            payload = self.record(row["uid"])
+            if any(
+                block["eligible"]
+                for message in payload["messages"]
+                for block in split_blocks(message["text"])
+            ):
+                pending.append(row["uid"])
+        return pending
+
+    @_bounded_sql
+    def needs_index_cleanup(self, *, check_callback: Any = None) -> bool:
+        """Whether orphaned blocks or stale/missing passage_fts rows need incremental cleanup.
+
+        When an interrupted refresh updates a record from eligible prose to text with no eligible
+        block, ``put()`` removes its occurrences without deleting orphaned blocks or passage rows.
+        Calling ``index_blocks(uids=[])`` removes those unreferenced derived rows.
+        """
+        if check_callback:
+            check_callback()
+        if self.connection.execute(
+            "SELECT 1 FROM blocks b WHERE NOT EXISTS "
+            "(SELECT 1 FROM occurrences o WHERE o.digest=b.digest) LIMIT 1"
+        ).fetchone():
+            return True
+        if self.schema == LIBRARY_SCHEMA:
+            if self.connection.execute(
+                "SELECT 1 FROM blocks b LEFT JOIN passage_fts f ON f.rowid=b.rowid "
+                "WHERE b.eligible=1 AND EXISTS (SELECT 1 FROM occurrences o WHERE o.digest=b.digest) "
+                "AND f.digest IS NOT b.digest LIMIT 1"
+            ).fetchone():
+                return True
+            if self.connection.execute(
+                "SELECT 1 FROM passage_fts f LEFT JOIN blocks b ON b.rowid=f.rowid "
+                "WHERE b.digest IS NOT f.digest OR b.eligible!=1 OR NOT EXISTS "
+                "(SELECT 1 FROM occurrences o WHERE o.digest=b.digest) LIMIT 1"
+            ).fetchone():
+                return True
+        return False
 
     @_bounded_sql
     def index_blocks(
@@ -1434,7 +1521,13 @@ class Library:
         return digest.hexdigest()
 
     @_bounded_sql
-    def verify(self, *, full: bool = True, check_callback: Any = None) -> list[str]:
+    def verify(
+        self,
+        *,
+        full: bool = True,
+        include_passages: bool = True,
+        check_callback: Any = None,
+    ) -> list[str]:
         problems = []
         integrity = self.connection.execute("PRAGMA integrity_check").fetchall()
         if [row[0] for row in integrity] != ["ok"]:
@@ -1459,7 +1552,7 @@ class Library:
             "WHERE f.uid IS NOT r.uid LIMIT 1"
         ).fetchone():
             problems.append("search identity is not aligned with its record row")
-        if self.schema == LIBRARY_SCHEMA:
+        if self.schema == LIBRARY_SCHEMA and include_passages:
             problems.extend(
                 verify_passages(
                     self.connection, full=full, record=self.record, check_callback=check_callback
