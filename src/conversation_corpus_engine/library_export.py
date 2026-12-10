@@ -124,9 +124,17 @@ class _CheckedBinary:
 
 
 class _Writer:
-    def __init__(self, destination: Path, callback: Callable[..., Any] | None) -> None:
+    def __init__(
+        self,
+        destination: Path,
+        callback: Callable[..., Any] | None,
+        ledger: Callable[[str], Any] | None = None,
+    ) -> None:
         self.destination = destination
         self.callback = callback
+        # ``ledger`` records each path before its file exists, so an interrupted export can
+        # still prove which partial files it wrote.
+        self.ledger = ledger
         self.files: list[str] = []
 
     @contextmanager
@@ -139,6 +147,8 @@ class _Writer:
             if parent == self.destination:
                 break
             parent.chmod(0o700)
+        if self.ledger is not None:
+            self.ledger(relative)
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         self.files.append(relative)
         with os.fdopen(descriptor, "wb") as stream:
@@ -891,7 +901,7 @@ def _require_empty_destination(destination: Path) -> None:
                 raise FileExistsError(f"refusing to replace existing export content: {entry}")
 
 
-def clear_export_files(destination: Path) -> dict[str, int]:
+def clear_export_files(destination: Path, *, owned: set[str] | None = None) -> dict[str, int]:
     """Remove the owned export files of a verified generation before a refresh rewrites them.
 
     Build and publication refuse unexpected files, so every non-receipt file of a verified
@@ -899,6 +909,9 @@ def clear_export_files(destination: Path) -> dict[str, int]:
     live database with its sidecars, and ``history/`` are kept. The caller must hold the
     publication lock and have verified the generation first. A symlink or unexpected file under
     ``history/`` is refused rather than followed or deleted.
+
+    ``owned`` names every relative path the caller can prove it wrote. When given, any other file
+    outside the kept entries is refused, all of them named, before anything is deleted.
     """
     destination = _absolute(destination)
     _no_symlinks(destination)
@@ -913,8 +926,22 @@ def clear_export_files(destination: Path) -> dict[str, int]:
         raise ValueError(
             f"generation contains an unexpected or symlinked history entry: {history_dir}"
         )
+    entries = sorted(destination.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+    if owned is not None:
+        unowned = sorted(
+            relative.as_posix()
+            for path in entries
+            if (relative := path.relative_to(destination)).parts[0] not in REFRESH_KEEP
+            and (path.is_symlink() or not path.is_dir())
+            and relative.as_posix() not in owned
+        )
+        if unowned:
+            raise ValueError(
+                "refusing to clear files the interrupted export did not write: "
+                + ", ".join(unowned[:10])
+            )
     removed = bytes_removed = 0
-    for path in sorted(destination.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+    for path in entries:
         relative = path.relative_to(destination)
         if path.is_symlink():
             raise ValueError(f"generation contains a symlink: {relative.as_posix()}")
@@ -956,6 +983,7 @@ def _export_profile(
     profile: str,
     limit_notes: int | None,
     caps: VaultCaps | None,
+    owned_ledger: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """The none, cards and full layouts: a capped (or absent) vault beside the same indexes."""
     caps = caps or VaultCaps()
@@ -977,7 +1005,7 @@ def _export_profile(
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination.chmod(0o700)
     _normalize_existing_permissions(destination)
-    writer = _Writer(destination, check_callback)
+    writer = _Writer(destination, check_callback, owned_ledger)
     plan.write(writer.text)
     gate = measure_vault(destination / "vault", caps) if profile != PROFILE_NONE else None
     if gate is not None and not gate["ok"]:
@@ -1038,8 +1066,11 @@ def export_library(
     vault_profile: str = LEGACY_PROFILE,
     limit_notes: int | None = None,
     caps: VaultCaps | None = None,
+    owned_ledger: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Create all reading derivatives, refusing any existing owned output.
+
+    ``owned_ledger``, when given, is called with each relative path before that file is created.
 
     ``check_callback`` receives impending write deltas as ``bytes_written`` and
     receives no arguments at cooperative deadline checkpoints. Exceptions leave
@@ -1073,6 +1104,7 @@ def export_library(
             profile=vault_profile,
             limit_notes=limit_notes,
             caps=caps,
+            owned_ledger=owned_ledger,
         )
     if limit_notes is not None or caps is not None:
         raise ValueError("limit_notes and caps apply to the none, cards and full profiles only")
@@ -1104,7 +1136,7 @@ def export_library(
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination.chmod(0o700)
     _normalize_existing_permissions(destination)
-    writer = _Writer(destination, check_callback)
+    writer = _Writer(destination, check_callback, owned_ledger)
     known = {row["uid"] for row in rows}
     for row in rows:
         _check(check_callback)

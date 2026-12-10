@@ -997,6 +997,82 @@ def test_verify_candidate_checks_refreshed_revision_payloads(tmp_path: Path) -> 
         verify_candidate(generation)
 
 
+def test_refresh_refuses_inconsistent_passages_before_writing_its_journal(
+    tmp_path: Path,
+) -> None:
+    project, store, _, documents, manifest, generation = _publish_initial(tmp_path)
+    (documents / "note.md").write_text("# Note\n\n" + _prose("passage-check"), encoding="utf-8")
+    refresh_library(manifest, project_root=project, store_root=store)
+    state_path = store / DIRECTORY / REFRESH_STATE
+    journal = state_path.read_bytes()
+    connection = sqlite3.connect(generation / "library.sqlite")
+    try:
+        connection.execute("UPDATE passage_fts SET body=body || ' altered'")
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()
+    (documents / "note.md").write_text("# Note\n\n" + _prose("after-tamper"), encoding="utf-8")
+    with pytest.raises(ValueError, match="passage search text differs from its block"):
+        refresh_library(manifest, project_root=project, store_root=store)
+    # The refused refresh never began: the journal is the published one, byte for byte.
+    assert state_path.read_bytes() == journal
+    assert json.loads(journal)["state"] == "published"
+    assert len(list((generation / HISTORY).glob("snapshot-2-*.json"))) == 0
+    with pytest.raises(ValueError, match="passage search text differs from its block"):
+        verify_candidate(generation, full=True)
+
+
+def test_export_retry_keeps_unowned_files_and_recovers_partial_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, store, archive, _, manifest, generation = _publish_initial(
+        tmp_path, vault_profile="cards"
+    )
+    _write_archive(
+        archive,
+        [
+            Conversation(
+                provider="chatgpt",
+                source_id="zeta",
+                title="Synthetic Zeta",
+                messages=[Message(role="user", text=_prose("zeta-added"))],
+            )
+        ],
+    )
+    real_text = library_build.library_export._Writer.text  # noqa: SLF001
+    written: list[str] = []
+
+    def stop_partway(self: Any, relative: str, chunks: Any) -> None:
+        real_text(self, relative, chunks)
+        written.append(relative)
+        if len(written) == 3:
+            raise KeyboardInterrupt("simulated stop partway through the export")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_build.library_export._Writer, "text", stop_partway)  # noqa: SLF001
+        with pytest.raises(KeyboardInterrupt):
+            refresh_library(manifest, project_root=project, store_root=store)
+    state = json.loads((store / DIRECTORY / REFRESH_STATE).read_text(encoding="utf-8"))
+    assert state["phase"] == "exporting" and state["exports_cleared"] is True
+    assert all((generation / relative).is_file() for relative in written)
+
+    unrelated = generation / "notes.tmp"
+    unrelated.write_text("kept", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"did not write: notes\.tmp"):
+        refresh_library(manifest, project_root=project, store_root=store)
+    assert unrelated.read_text(encoding="utf-8") == "kept"
+    # The refusal came before cleanup, so the partial output is still there to recover.
+    assert all((generation / relative).is_file() for relative in written)
+
+    unrelated.unlink()
+    assert refresh_library(manifest, project_root=project, store_root=store)["snapshot"] == 2
+    assert verify_candidate(generation, full=True)["snapshot"] == 2
+    assert not (store / DIRECTORY / library_build.REFRESH_EXPORT_OWNED).exists()
+    with Library(generation / "library.sqlite") as library:
+        assert library.search("zeta-added", unit="passage")["total"] == 1
+
+
 def test_refresh_retry_removes_abandoned_receipt_temporaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
@@ -59,6 +60,9 @@ HISTORY = "history"
 MAX_SNAPSHOT_HISTORY = 32
 RETIRED = "retired-generations.json"
 RETIRED_SCHEMA = "cce.library-retired-generations.v1"
+# Beside the refresh journal: one generation-relative path per line, for every export file the
+# pending refresh owns (the verified base inventory, then each file before it is written).
+REFRESH_EXPORT_OWNED = "refresh-export-owned.txt"
 _GENERATION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 # What a stopped private_json leaves beside a refreshed generation's receipts and history.
 _RECEIPT_TEMPORARY = re.compile(r"\.(?:report|sources|build-state)\.json\.[0-9a-f]{32}\.tmp")
@@ -1052,7 +1056,9 @@ def refresh_library(
                     "the published generation's history holds an unexpected entry; remove it "
                     "before refreshing"
                 )
-            verify_candidate(generation)
+            # Full: a refreshed base's database is bound by no artifact hash, so its passages and
+            # sources are checked here, before the journal exists, not after writing begins.
+            verify_candidate(generation, full=True)
         else:
             problems = _verify_refresh_base(generation, base_report)
             if problems:
@@ -1283,17 +1289,27 @@ def refresh_library(
                 )
                 if needs_export:
                     report["phase"] = "exporting"
+                    owned_path = root / REFRESH_EXPORT_OWNED
+                    if exports_cleared:
+                        # A retry deletes only what the base inventory or the interrupted export
+                        # recorded; anything added since is refused and named, never removed.
+                        owned = _read_export_owned(owned_path)
+                    else:
+                        owned = set(base_report.get("artifacts", {}))
+                        _write_export_owned(owned_path, owned)
                     exports_cleared = True
                     write_state("exporting")
                     emit({"stage": "export", "records": report["status"]["records"]})
-                    removed = library_export.clear_export_files(generation)
+                    removed = library_export.clear_export_files(generation, owned=owned)
                     report["refresh"]["cleared_export"] = removed
-                    report["exports"] = library_export.export_library(
-                        library,
-                        generation,
-                        check_callback=check_bound,
-                        vault_profile=profile,
-                    )
+                    with _export_owned_ledger(owned_path) as record_owned:
+                        report["exports"] = library_export.export_library(
+                            library,
+                            generation,
+                            check_callback=check_bound,
+                            vault_profile=profile,
+                            owned_ledger=record_owned,
+                        )
                 else:
                     report["exports"] = {**base_report.get("exports", {}), "reused": True}
                 check_bound()
@@ -1408,6 +1424,8 @@ def refresh_library(
             }
             private_json(root / POINTER, new_pointer)
             write_state("published")
+            with contextlib.suppress(OSError):
+                (root / REFRESH_EXPORT_OWNED).unlink(missing_ok=True)
         except BaseException as error:
             report["complete"] = False
             with contextlib.suppress(OSError, ValueError):
@@ -1439,6 +1457,41 @@ def refresh_library(
             "retired": pruned,
             "prune_errors": prune_errors,
         }
+
+
+def _write_export_owned(path: Path, owned: set[str]) -> None:
+    """Durably replace the owned-export ledger before anything is cleared."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.unlink(missing_ok=True)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.writelines(f"{relative}\n" for relative in sorted(owned))
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def _read_export_owned(path: Path) -> set[str]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(
+            "the interrupted refresh has no record of the export files it owns; check the "
+            "generation by hand before refreshing again"
+        )
+    return {line for line in path.read_text(encoding="utf-8").splitlines() if line}
+
+
+@contextlib.contextmanager
+def _export_owned_ledger(path: Path) -> Iterator[Callable[[str], None]]:
+    """Append each export path to the ledger before its file is created."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+
+        def record(relative: str) -> None:
+            stream.write(f"{relative}\n")
+            stream.flush()
+
+        yield record
+        os.fsync(stream.fileno())
 
 
 def _database_sidecar(database: Path, suffix: str) -> Path:
@@ -1666,7 +1719,15 @@ def _is_refreshed_report(report: dict[str, Any]) -> bool:
     )
 
 
-def verify_candidate(generation: Path, *, reader: Library | None = None) -> dict[str, Any]:
+def verify_candidate(
+    generation: Path, *, reader: Library | None = None, full: bool = False
+) -> dict[str, Any]:
+    """Check a candidate against its report before it is published or refreshed.
+
+    ``full`` also checks every derived passage and source of a refreshed snapshot: no artifact
+    hash binds its database, so only that check catches search passages that disagree with their
+    blocks. A built candidate's database is bound by its artifact hash and needs no more.
+    """
     report = json.loads((generation / "report.json").read_text(encoding="utf-8"))
     if report.get("schema") != REPORT_SCHEMA or not report.get("complete"):
         raise ValueError("candidate does not have completed verification")
@@ -1721,7 +1782,7 @@ def verify_candidate(generation: Path, *, reader: Library | None = None) -> dict
         if reader
         else Library(generation / "library.sqlite") as library
     ):
-        problems = library.verify(full=False)
+        problems = library.verify(full=full and refreshed)
         if refreshed:
             # No artifact hash binds a refreshed database file, and neither fingerprint covers
             # stored revision payloads, so decode and check each one against its digest.
@@ -1769,7 +1830,7 @@ def publish_library(generation: Path, *, project_root: Path, store_root: Path) -
         state = _read_refresh_state(state_path)
         if state is not None and refresh_is_pending(state, current or {}):
             raise ValueError("library refresh in progress or interrupted; retry the refresh")
-        report = verify_candidate(generation)
+        report = verify_candidate(generation, full=True)
         report_hash = sha256_file(generation / "report.json")
         relative = generation.relative_to(root).as_posix()
         if current and current.get("generation") == relative:
