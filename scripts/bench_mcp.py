@@ -64,7 +64,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -255,7 +255,13 @@ def fingerprint(target: Target, *, content: bool) -> dict[str, list[Any]]:
             digest = _sha256(Path(entry.path)) if content and target.hashed(relative) else ""
             entries[relative] = [status.st_size, status.st_mtime_ns, digest]
 
-    with read_lease(root / DIRECTORY) if recursive else read_generation_lease(target.path):
+    with ExitStack() as lease:
+        try:
+            lease.enter_context(
+                read_lease(root / DIRECTORY) if recursive else read_generation_lease(target.path)
+            )
+        except OSError as exc:
+            raise HarnessError(f"no published library to lease: {exc.strerror}") from exc
         walk(root)
     return entries
 

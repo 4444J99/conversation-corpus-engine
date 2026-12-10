@@ -1516,6 +1516,7 @@ def handle_library(args: argparse.Namespace) -> int:
                 progress=_progress,
                 vault_profile=args.vault_profile,
                 prune_retired=args.prune_retired,
+                implicit_manifest=args.manifest is None,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 1 if result.get("prune_errors") else 0

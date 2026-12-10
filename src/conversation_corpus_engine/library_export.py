@@ -837,6 +837,11 @@ def _is_generation_dir(destination: Path) -> bool:
     )
 
 
+def is_valid_history_dir(history_dir: Path) -> bool:
+    """True when ``history/`` holds only regular snapshot files, as refresh cleanup requires."""
+    return _is_valid_history_dir(history_dir)
+
+
 def _is_valid_history_dir(history_dir: Path) -> bool:
     if history_dir.is_symlink() or not history_dir.is_dir():
         return False

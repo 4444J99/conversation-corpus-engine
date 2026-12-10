@@ -9,10 +9,13 @@ import os
 import sqlite3
 import subprocess
 import time
+import zlib
 from argparse import Namespace
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Any
 
 import pytest
@@ -21,6 +24,7 @@ from conversation_corpus_engine import (
     archive_read_library,
     attribution_commands,
     library_build,
+    library_commands,
     library_lease,
     library_mcp,
     library_serve,
@@ -439,10 +443,10 @@ def _assert_published_reads_unavailable(
 
 
 @pytest.fixture
-def published_server():
-    running = []
+def published_server() -> Iterator[Callable[[Path], ThreadingHTTPServer]]:
+    running: list[tuple[ThreadingHTTPServer, Thread]] = []
 
-    def start(store):
+    def start(store: Path) -> ThreadingHTTPServer:
         server, thread = library_serve.start_in_thread(store)
         running.append((server, thread))
         return server
@@ -730,12 +734,15 @@ def test_refresh_guards_tamper_and_history_pruning(
     assert not (store / DIRECTORY / "publication.lock").exists()
     assert not (store / DIRECTORY / REFRESH_STATE).exists()
 
-    # Git-visible store is refused before creating lock files.
+    # A registered store that later becomes Git-visible is refused before creating lock files.
+    git_project = tmp_path / "git-project"
     git_store = tmp_path / "git-repo" / "store"
+    git_project.mkdir()
     git_store.mkdir(parents=True)
+    register_corpus_store(git_project, git_store)
     subprocess.run(["git", "-C", str(git_store.parent), "init", "-q"], check=True)
-    with pytest.raises(CorpusStoreError, match="Git-visible|registration"):
-        refresh_library(manifest, project_root=project, store_root=git_store)
+    with pytest.raises(CorpusStoreError, match="Git-visible"):
+        refresh_library(manifest, project_root=git_project, store_root=git_store)
     assert not (git_store / DIRECTORY / "publication.lock").exists()
 
     # Publish a valid generation.
@@ -894,3 +901,296 @@ def test_cli_refresh_and_verify_end_to_end(tmp_path: Path, capsys: Any) -> None:
     sources_path.write_text(json.dumps(bad_sources), encoding="utf-8")
     with pytest.raises(ValueError, match="resume manifest"):
         load_published_manifest(store)
+
+
+def _extra_documents(tmp_path: Path, manifest: dict[str, Any], tag: str) -> dict[str, Any]:
+    extra = tmp_path / f"extra-{tag}"
+    extra.mkdir()
+    (extra / "added.md").write_text("# Added\n\n" + _prose(tag), encoding="utf-8")
+    return {
+        **manifest,
+        "documents": [
+            *manifest["documents"],
+            {
+                "id": f"extra-{tag}",
+                "root": str(extra),
+                "include": ["**/*.md"],
+                "wing": "authored",
+                "lane": "research",
+                "kind": "document",
+            },
+        ],
+    }
+
+
+def _fail_pointer_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_private_json = library_build.private_json
+
+    def fail(path: Path, value: Any) -> None:
+        if path.name == POINTER:
+            raise OSError("simulated pointer crash")
+        real_private_json(path, value)
+
+    monkeypatch.setattr(library_build, "private_json", fail)
+
+
+def _refresh_cli(store: Path, project: Path) -> int:
+    args = build_parser().parse_args(
+        ["library", "refresh", "--store-root", str(store), "--project-root", str(project)]
+    )
+    return handle_library(args)
+
+
+def test_prune_retired_keeps_unpublished_and_failed_candidates(tmp_path: Path) -> None:
+    project, store, _, documents, manifest, generation = _publish_initial(tmp_path)
+    (documents / "note.md").write_text("# Note\n\n" + _prose("staged-only"), encoding="utf-8")
+    staged = Path(build_library(manifest, project_root=project, store_root=store)["generation"])
+    failed = store / DIRECTORY / "generations" / "generation-failed-for-resume"
+    failed.mkdir(mode=0o700)
+    (failed / "build-state.json").write_text('{"state": "failed"}\n', encoding="utf-8")
+
+    refreshed = refresh_library(
+        manifest, project_root=project, store_root=store, prune_retired=True
+    )
+    assert refreshed["retired"] == []
+    assert refreshed["prune_errors"] == []
+    assert staged.is_dir() and verify_candidate(staged)["complete"] is True
+    assert (failed / "build-state.json").is_file()
+    assert current_generation(store) == generation
+
+
+@pytest.mark.parametrize("history_written", [True, False])
+def test_stop_around_snapshot_history_write_is_resumable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history_written: bool
+) -> None:
+    project, store, _, documents, manifest, generation = _publish_initial(tmp_path)
+    (documents / "note.md").write_text("# Note\n\n" + _prose("after-history"), encoding="utf-8")
+    real = library_build._write_snapshot_history  # noqa: SLF001
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        if history_written:
+            real(*args, **kwargs)
+        raise KeyboardInterrupt("simulated stop around the history write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_build, "_write_snapshot_history", stop)
+        with pytest.raises(KeyboardInterrupt):
+            refresh_library(manifest, project_root=project, store_root=store)
+    assert refresh_library(manifest, project_root=project, store_root=store)["snapshot"] == 2
+    assert len(list((generation / HISTORY).glob("snapshot-1-*.json"))) == 1
+    assert verify_candidate(generation)["snapshot"] == 2
+
+
+def test_verify_candidate_checks_refreshed_revision_payloads(tmp_path: Path) -> None:
+    project, store, _, documents, manifest, generation = _publish_initial(tmp_path)
+    (documents / "note.md").write_text("# Note\n\n" + _prose("payload-check"), encoding="utf-8")
+    refresh_library(manifest, project_root=project, store_root=store)
+    assert verify_candidate(generation)["snapshot"] == 2
+    connection = sqlite3.connect(generation / "library.sqlite")
+    try:
+        connection.execute("UPDATE objects SET payload=?", (zlib.compress(b"x"),))
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()
+    with pytest.raises(ValueError, match="revision object hash mismatch"):
+        verify_candidate(generation)
+
+
+def test_refresh_retry_removes_abandoned_receipt_temporaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, store, _, _, manifest, generation = _publish_initial(tmp_path)
+    with monkeypatch.context() as patch:
+        _fail_pointer_write(patch)
+        with pytest.raises(OSError, match="simulated pointer crash"):
+            refresh_library(manifest, project_root=project, store_root=store)
+    # A stop inside private_json leaves its temporary beside the receipt it was replacing.
+    (generation / f".report.json.{'a' * 32}.tmp").write_text("{", encoding="utf-8")
+    history = next((generation / HISTORY).glob("snapshot-*.json"))
+    (history.parent / f".{history.name}.{'b' * 32}.tmp").write_text("{", encoding="utf-8")
+    unrelated = generation / "notes.tmp"
+    unrelated.write_text("kept", encoding="utf-8")
+    with pytest.raises(ValueError, match="notes.tmp"):
+        refresh_library(manifest, project_root=project, store_root=store)
+    unrelated.unlink()
+
+    assert refresh_library(manifest, project_root=project, store_root=store)["snapshot"] == 2
+    assert not list(generation.glob(".*.tmp"))
+    assert not list((generation / HISTORY).glob(".*.tmp"))
+    assert verify_candidate(generation)["snapshot"] == 2
+
+
+def test_cli_implicit_manifest_is_bound_to_the_snapshot_selected_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    project, store, _, _, manifest, _ = _publish_initial(tmp_path)
+    newer = _extra_documents(tmp_path, manifest, "published-meanwhile")
+    real_load = library_commands.load_published_manifest
+    published: list[Path] = []
+
+    def load_then_publish_elsewhere(store_root: Path) -> dict[str, Any]:
+        loaded = real_load(store_root)
+        candidate = Path(build_library(newer, project_root=project, store_root=store)["generation"])
+        publish_library(candidate, project_root=project, store_root=store)
+        published.append(candidate)
+        return loaded
+
+    monkeypatch.setattr(library_commands, "load_published_manifest", load_then_publish_elsewhere)
+    assert _refresh_cli(store, project) == 2
+    assert "source manifest changed" in capsys.readouterr().err
+    (candidate,) = published
+    assert json.loads((candidate / "sources.json").read_text(encoding="utf-8")) == newer
+    assert not (candidate / HISTORY).exists()
+    assert not (store / DIRECTORY / REFRESH_STATE).exists()
+
+    monkeypatch.undo()
+    assert _refresh_cli(store, project) == 0
+    capsys.readouterr()
+    assert json.loads((candidate / "sources.json").read_text(encoding="utf-8")) == newer
+
+
+def test_implicit_retry_uses_the_interrupted_attempts_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    project, store, _, _, manifest, generation = _publish_initial(tmp_path)
+    newer = _extra_documents(tmp_path, manifest, "added-source")
+
+    def stop(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt("simulated stop before the documents are read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_build, "iter_documents", stop)
+        with pytest.raises(KeyboardInterrupt):
+            refresh_library(newer, project_root=project, store_root=store)
+    assert load_published_manifest(store) == newer
+    assert _refresh_cli(store, project) == 0
+    capsys.readouterr()
+    assert json.loads((generation / "sources.json").read_text(encoding="utf-8")) == newer
+    with Library(generation / "library.sqlite") as library:
+        assert library.search("added-source", unit="passage")["total"] == 1
+
+
+def test_implicit_retry_refuses_an_unrecoverable_pending_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, store, _, _, manifest, _ = _publish_initial(tmp_path)
+    newer = _extra_documents(tmp_path, manifest, "unrecorded")
+
+    def stop(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt("simulated stop before the documents are read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_build, "iter_documents", stop)
+        with pytest.raises(KeyboardInterrupt):
+            refresh_library(newer, project_root=project, store_root=store)
+    # A journal written before pending manifests were recorded names only the manifest hash.
+    state_path = store / DIRECTORY / REFRESH_STATE
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state.pop("pending_manifest")
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(ValueError, match="--manifest"):
+        load_published_manifest(store)
+    assert refresh_library(newer, project_root=project, store_root=store)["snapshot"] == 2
+
+
+def test_retry_after_profile_switch_keeps_report_and_export_profile_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, store, _, _, manifest, generation = _publish_initial(tmp_path, vault_profile="cards")
+    with monkeypatch.context() as patch:
+        _fail_pointer_write(patch)
+        with pytest.raises(OSError, match="simulated pointer crash"):
+            refresh_library(manifest, project_root=project, store_root=store, vault_profile="none")
+    refresh_library(manifest, project_root=project, store_root=store)
+    report = verify_candidate(generation)
+    export_manifest = json.loads((generation / "export-manifest.json").read_text(encoding="utf-8"))
+    assert report["vault_profile"] == export_manifest["profile"]
+    assert (generation / "vault" / "Home.md").is_file() is (report["vault_profile"] != "none")
+
+
+def _make_legacy_published(store: Path, generation: Path) -> None:
+    """Rewrite a published generation as a legacy export whose report names no profile."""
+    clear_export_files(generation)
+    with Library(generation / "library.sqlite") as library:
+        export_library(library, generation, vault_profile="legacy")
+    report = json.loads((generation / "report.json").read_text(encoding="utf-8"))
+    report.pop("vault_profile", None)
+    artifacts = {
+        file.relative_to(generation).as_posix(): {
+            "sha256": library_build.sha256_file(file),
+            "bytes": file.stat().st_size,
+        }
+        for file in sorted(generation.rglob("*"))
+        if file.is_file() and file.name not in {"report.json", "build-state.json"}
+    }
+    report["artifacts"] = artifacts
+    report["artifact_bytes"] = sum(item["bytes"] for item in artifacts.values())
+    (generation / "report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    pointer = json.loads((store / DIRECTORY / POINTER).read_text(encoding="utf-8"))
+    pointer["report_sha256"] = library_build.sha256_file(generation / "report.json")
+    (store / DIRECTORY / POINTER).write_text(
+        json.dumps(pointer, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def test_legacy_profile_survives_an_interrupted_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, store, _, documents, manifest, generation = _publish_initial(tmp_path)
+    _make_legacy_published(store, generation)
+    (documents / "note.md").write_text("# Note\n\n" + _prose("legacy-retry"), encoding="utf-8")
+
+    def fail_export(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("simulated export crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_build.library_export, "export_library", fail_export)
+        with pytest.raises(RuntimeError, match="simulated export crash"):
+            refresh_library(manifest, project_root=project, store_root=store)
+    assert not (generation / "export-manifest.json").exists()
+    refreshed = refresh_library(manifest, project_root=project, store_root=store)
+    assert refreshed["vault_profile"] == "legacy"
+    assert verify_candidate(generation)["vault_profile"] == "legacy"
+
+
+def test_rows_from_a_rejected_archive_scan_are_not_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, store, archive, _, manifest, generation = _publish_initial(tmp_path)
+    alpha = Conversation(
+        provider="chatgpt",
+        source_id="alpha",
+        title="Synthetic Alpha",
+        messages=[Message(role="user", text=_prose("alpha-initial"))],
+    )
+    gamma = Conversation(
+        provider="chatgpt",
+        source_id="gamma",
+        title="Synthetic Gamma",
+        messages=[Message(role="user", text=_prose("gamma-rejected"))],
+    )
+    _write_archive(archive, [alpha, gamma])
+    source = archive / "provider-chatgpt" / "collection-chatgpt-conversations.jsonl"
+    real_put = Library.put
+
+    def put_then_replace_source(self: Library, item: Conversation, **kwargs: Any) -> Any:
+        result = real_put(self, item, **kwargs)
+        if item.source_id == "gamma":
+            # The producer atomically replaces the file without gamma after it was accepted.
+            replacement = source.with_name("replacement.part")
+            replacement.write_text(json.dumps(alpha.to_dict()) + "\n", encoding="utf-8")
+            replacement.replace(source)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Library, "put", put_then_replace_source)
+        with pytest.raises(ValueError, match="changed during read"):
+            refresh_library(manifest, project_root=project, store_root=store)
+    refresh_library(manifest, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        assert "chatgpt-gamma" not in {row["uid"] for row in library.rows()}
+        assert library.search("gamma-rejected", unit="passage")["total"] == 0
+        assert library.verify(full=True) == []

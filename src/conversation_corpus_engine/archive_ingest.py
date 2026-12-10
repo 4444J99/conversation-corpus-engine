@@ -876,6 +876,15 @@ def _ingest_provider(
             "build_options": build_options,
             "inputs": tracker.inputs(),
         }
+    # Describe the source before replacing the shards, so a reader that cannot describe it now
+    # leaves the previous shards and manifest consistent with each other. A library family's
+    # account was taken under the lease that read its records; another provider that also read
+    # library pages (ChatGPT) keeps its own account.
+    channels = (
+        tracker.channels
+        if spec.source == SOURCE_LIBRARY and tracker.channels is not None
+        else spec.module.channels(root)
+    )
     _publish_shards(paths, spec.name, build, folder_entries=options.get("folder_entries"))
     # The digests of what this provider now holds, for the lineage of generations.
     options.setdefault("lineage_digests", {})[spec.name] = seen
@@ -914,7 +923,6 @@ def _ingest_provider(
     live_capture_uids.update(
         set(options.get("protected_capture_uids", {}).get(spec.name, [])) & seen.keys()
     )
-    channels = spec.module.channels(root)
     if extra_files:
         channels["read"].append(
             f"{len(extra_files)} extra live capture file(s), read before export shards"

@@ -29,6 +29,7 @@ from conversation_corpus_engine.archive_model import (
 from conversation_corpus_engine.archive_search import build_search_store
 from conversation_corpus_engine.archive_search import search as search_archive
 from conversation_corpus_engine.corpus_store import register_corpus_store
+from conversation_corpus_engine.library_lease import RefreshInProgress
 from conversation_corpus_engine.library_store import Library
 
 GENERATION = "generations/generation-test-aaaa"
@@ -747,3 +748,78 @@ def test_googledrive_body_fts(archive_env, tmp_path: Path) -> None:
         "googledrive-doc-body"
     ]
     assert search_archive(archive_env.paths, BODY_TERM, providers=["googledrive"], authors=[HUMAN])
+
+
+def test_channels_come_from_the_lease_that_read_the_records(
+    archive_env, library_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ingest(archive_env, library_root, ["codex"])
+    with Library(library_root / GENERATION / "library.sqlite", writable=True) as library:
+        library.put(
+            _conversation(
+                "codex", "cx-2", [_turn("user", "another task", "typed", 1)], session_kind="root"
+            )
+        )
+
+    def refresh_started(self: bridge.FamilyReader, root: Path) -> dict[str, list[str]]:
+        raise RefreshInProgress("library refresh in progress; retry shortly")
+
+    # A refresh that starts after the records were read cannot strand the new shards beside
+    # the old manifest: the channel account was taken under the reading lease.
+    monkeypatch.setattr(bridge.FamilyReader, "channels", refresh_started)
+    info = _ingest(archive_env, library_root, ["codex"])["providers"]["codex"]
+    assert info["conversations"] == 2
+    assert info["channels"]["read"][0].startswith("2 library record(s)")
+    assert load_manifest(archive_env.paths)["providers"]["codex"]["conversations"] == 2
+
+
+def test_each_library_family_binds_the_database_bytes_it_read(
+    archive_env, library_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = library_root / GENERATION / "library.sqlite"
+    real_iter_family = bridge.iter_family
+    first: list[str] = []
+
+    def read_then_refresh(root: Path, tracker: SourceTracker, family: Any) -> Any:
+        yield from real_iter_family(root, tracker, family)
+        if not first:
+            first.append(family.name)
+            # An in-place refresh lands between two library families of one ingest.
+            with Library(database, writable=True) as library:
+                library.put(
+                    _conversation(
+                        "claudecode",
+                        "root-2",
+                        [_turn("user", "a later session", "typed", 1)],
+                        session_kind="root",
+                    )
+                )
+            pointer = json.loads((library_root / "current.json").read_text(encoding="utf-8"))
+            pointer["report_sha256"] = "q" * 64
+            (library_root / "current.json").write_text(json.dumps(pointer), encoding="utf-8")
+
+    monkeypatch.setattr(bridge, "iter_family", read_then_refresh)
+    providers = _ingest(archive_env, library_root, ["claudecode", "codex"])["providers"]
+    (second,) = {"claudecode", "codex"} - set(first)
+    bound = {
+        name: next(
+            item["sha256"]
+            for item in providers[name]["inputs"]
+            if item["source_file"].endswith("library.sqlite")
+        )
+        for name in ("claudecode", "codex")
+    }
+    assert bound[second] == sha256_file(database)
+    assert bound[first[0]] != bound[second]
+
+
+def test_chatgpt_keeps_its_own_channel_account_beside_the_library_pages(
+    archive_env, library_root: Path
+) -> None:
+    info = _ingest(archive_env, library_root, ["chatgpt"])["providers"]["chatgpt"]
+    spec = PROVIDER_SPECS["chatgpt"]
+    own = spec.module.channels(Path(info["source_root"]))
+    assert info["channels"] == {
+        "read": [*own["read"], "1 library page record(s)"],
+        "not_read": own["not_read"],
+    }

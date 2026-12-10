@@ -32,6 +32,7 @@ the reader counters, so `verify` can hold the ingest to the library's own manife
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from collections.abc import Iterator
@@ -271,7 +272,18 @@ def describe(root: Path, family: Family) -> dict[str, list[str]]:
     library, database, pointer, pointer_bytes = open_target(root)
     with library:
         rows, orphans = _selected_and_unclaimed(library, family)
-        counts = _family_counts(rows)
+    return _account(family, rows, orphans, database, pointer, pointer_bytes)
+
+
+def _account(
+    family: Family,
+    rows: list[dict[str, Any]],
+    orphans: int,
+    database: Path,
+    pointer: Path | None,
+    pointer_bytes: bytes,
+) -> dict[str, list[str]]:
+    counts = _family_counts(rows)
     read = [
         f"{counts['records']} library record(s), {counts['messages']} message(s)"
         f" of provider {family.library_provider}"
@@ -343,7 +355,13 @@ def iter_family(root: Path, tracker: SourceTracker, family: Family) -> Iterator[
     """
     library, database, pointer, pointer_bytes = open_target(root)
     with library:
-        database_input = tracker.provenance(database, origin="library_generation")
+        # The database is rewritten in place by a refresh, so a cached digest is valid only for
+        # the pointer snapshot it was taken under; a bare generation is hashed every time.
+        database_input = tracker.provenance(
+            database,
+            origin="library_generation",
+            snapshot=hashlib.sha256(pointer_bytes).hexdigest() if pointer is not None else "",
+        )
         generation: dict[str, Any] = {
             "generation": database.parent.name,
             "database_sha256": database_input["source_sha256"],
@@ -363,6 +381,9 @@ def iter_family(root: Path, tracker: SourceTracker, family: Family) -> Iterator[
         tracker.metadata["library_generation"] = generation
         family_rows, orphans = _selected_and_unclaimed(library, family)
         counts = _family_counts(family_rows)
+        # Taken under the same lease as the records: a refresh that starts after this read
+        # cannot fail the account the ingest writes once it has replaced the shards.
+        tracker.channels = _account(family, family_rows, orphans, database, pointer, pointer_bytes)
         tracker.note("library_records", counts["records"])
         tracker.note("library_messages", counts["messages"])
         tracker.note("library_empty_records", counts["empty_records"])

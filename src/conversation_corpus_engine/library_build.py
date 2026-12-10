@@ -57,6 +57,12 @@ REPORT_SCHEMA = "cce.library-build.v1"
 SNAPSHOT_HISTORY_SCHEMA = "cce.library-snapshot-history.v1"
 HISTORY = "history"
 MAX_SNAPSHOT_HISTORY = 32
+RETIRED = "retired-generations.json"
+RETIRED_SCHEMA = "cce.library-retired-generations.v1"
+_GENERATION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+# What a stopped private_json leaves beside a refreshed generation's receipts and history.
+_RECEIPT_TEMPORARY = re.compile(r"\.(?:report|sources|build-state)\.json\.[0-9a-f]{32}\.tmp")
+_HISTORY_TEMPORARY = re.compile(r"\.snapshot-[1-9][0-9]*-[0-9a-f]{12}\.json\.[0-9a-f]{32}\.tmp")
 _RESUME_KEYS = {"resume_generation", "resume_mode"}
 _VOLATILE_DATABASE_FILES = {
     "library.sqlite",
@@ -76,12 +82,17 @@ def _json_bytes(value: Any) -> bytes:
 def private_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with temp.open("x", encoding="utf-8") as stream:
-        temp.chmod(0o600)
-        stream.write(_json_bytes(value).decode("utf-8"))
-        stream.flush()
-        os.fsync(stream.fileno())
-    temp.replace(path)
+    try:
+        with temp.open("x", encoding="utf-8") as stream:
+            temp.chmod(0o600)
+            stream.write(_json_bytes(value).decode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        raise
     directory = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(directory)
@@ -256,11 +267,14 @@ def _ingest_manifest(
     check_bound: Any,
     report: dict[str, Any],
     limits: dict[str, int],
+    archive_scope: Any = contextlib.nullcontext,
 ) -> None:
     """Read every declared source through the adapters and hand each record to ``accept``.
 
     Shared by the candidate builder and the in-place refresh so both apply the same bounds,
-    findings, receipts and observation rules. The caller owns ``report["phase"]``.
+    findings, receipts and observation rules. The caller owns ``report["phase"]``. Each
+    normalized archive file is read inside ``archive_scope()``; the in-place refresh passes a
+    transaction there, so the rows of a file rejected after its read are never kept.
     """
     archive_sources = [(path, False) for path in manifest.get("archives", [])]
     archive_sources.extend((path, True) for path in manifest.get("snapshot_archives", []))
@@ -275,32 +289,33 @@ def _ingest_manifest(
         for source in files:
             if source.is_symlink() or source.parent.is_symlink():
                 raise ValueError("normalized archive source must not be symlinked")
-            before = source.stat()
-            count = 0
-            source_digest = hashlib.sha256()
-            with source.open("rb") as stream:
-                while raw_line := stream.readline(128 * 1024**2 + 1):
-                    check_bound()
-                    if len(raw_line) > 128 * 1024**2:
-                        raise ValueError("normalized archive row exceeds 128 MiB")
-                    source_digest.update(raw_line)
-                    if not raw_line.strip():
-                        continue
-                    item = Conversation.from_dict(json.loads(raw_line))
-                    item.extra.setdefault("wing", "ai")
-                    item.extra.setdefault("lane", "conversations")
-                    item.extra.setdefault(
-                        "body_status", "full" if item.messages else "metadata_only"
-                    )
-                    accept(item, observation_only=observation_only)
-                    count += 1
-            after = source.stat()
-            if (before.st_size, before.st_mtime_ns, before.st_ino) != (
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ino,
-            ):
-                raise ValueError("normalized archive source changed during read")
+            with archive_scope():
+                before = source.stat()
+                count = 0
+                source_digest = hashlib.sha256()
+                with source.open("rb") as stream:
+                    while raw_line := stream.readline(128 * 1024**2 + 1):
+                        check_bound()
+                        if len(raw_line) > 128 * 1024**2:
+                            raise ValueError("normalized archive row exceeds 128 MiB")
+                        source_digest.update(raw_line)
+                        if not raw_line.strip():
+                            continue
+                        item = Conversation.from_dict(json.loads(raw_line))
+                        item.extra.setdefault("wing", "ai")
+                        item.extra.setdefault("lane", "conversations")
+                        item.extra.setdefault(
+                            "body_status", "full" if item.messages else "metadata_only"
+                        )
+                        accept(item, observation_only=observation_only)
+                        count += 1
+                after = source.stat()
+                if (before.st_size, before.st_mtime_ns, before.st_ino) != (
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_ino,
+                ):
+                    raise ValueError("normalized archive source changed during read")
             report["sources"].append(
                 {
                     "kind": "snapshot_archive" if observation_only else "normalized_archive",
@@ -822,8 +837,17 @@ def build_library(
         raise
 
 
+def _without_resume(manifest: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in manifest.items() if key not in _RESUME_KEYS}
+
+
 def load_published_manifest(store_root: Path) -> dict[str, Any]:
-    """Load the complete source manifest recorded in the current published generation."""
+    """The source manifest an implicit refresh uses.
+
+    That is the interrupted attempt's manifest while a refresh is pending, otherwise the complete
+    manifest recorded in the current published generation. ``refresh_library`` repeats this
+    selection under its lock and refuses a manifest that no longer matches it.
+    """
     store_root = store_root.expanduser().absolute()
     pointer = _pointer(store_root)
     if pointer is None:
@@ -832,6 +856,31 @@ def load_published_manifest(store_root: Path) -> dict[str, Any]:
     generation = _refresh_generation(store_root, pointer, state)
     if generation is None:
         raise ValueError("the published library generation is missing or inconsistent")
+    return _implicit_manifest(generation, state, pointer)
+
+
+def _implicit_manifest(
+    generation: Path, state: dict[str, Any] | None, pointer: dict[str, Any]
+) -> dict[str, Any]:
+    pending = state is not None and refresh_is_pending(state, pointer)
+    if pending and state is not None:
+        recorded = state.get("pending_manifest")
+        if isinstance(recorded, dict) and digest_json(recorded) == state.get("manifest_hash"):
+            return recorded
+    published = _published_manifest(generation)
+    if (
+        pending
+        and state is not None
+        and digest_json(_without_resume(published)) != state.get("manifest_hash")
+    ):
+        raise ValueError(
+            "the interrupted refresh used a source manifest it did not record; pass --manifest "
+            "with that complete source manifest to finish it"
+        )
+    return published
+
+
+def _published_manifest(generation: Path) -> dict[str, Any]:
     sources_path = generation / "sources.json"
     if sources_path.is_symlink() or not sources_path.is_file():
         raise ValueError("published library generation is missing sources.json")
@@ -858,6 +907,7 @@ def refresh_library(
     progress: Any = None,
     vault_profile: str | None = None,
     prune_retired: bool = False,
+    implicit_manifest: bool = False,
 ) -> dict[str, Any]:
     """Refresh the published generation in place, without staging a second corpus copy.
 
@@ -867,6 +917,9 @@ def refresh_library(
     attempt left unindexed) are reindexed. Reading derivatives are regenerated in the same
     generation, the database is verified, and a new verified snapshot report is published
     atomically. Re-running after an interruption is safe and idempotent.
+
+    ``implicit_manifest`` says the caller loaded ``manifest`` with ``load_published_manifest``
+    before the lock; the refresh repeats that selection under the lock and refuses a mismatch.
     """
     if vault_profile is not None and vault_profile not in VAULT_PROFILES:
         raise ValueError(
@@ -926,11 +979,21 @@ def refresh_library(
             source_roots=sources,
         )
         generation = authorization.destination
+        # Every writer is excluded and readers are drained, so a temporary left by a stopped
+        # receipt write is known to be abandoned.
+        _remove_abandoned_temporaries(generation)
         retrying = state is not None and refresh_is_pending(state, pointer)
         if retrying and state is not None and state.get("base_pointer") != pointer:
             raise ValueError(
                 "the published snapshot changed after an interrupted refresh began; start a new "
                 "refresh"
+            )
+        if implicit_manifest and digest_json(
+            _without_resume(_implicit_manifest(generation, state, pointer))
+        ) != digest_json(_without_resume(manifest)):
+            raise ValueError(
+                "the published source manifest changed before the refresh lock was taken; "
+                "retry the refresh"
             )
         base_report = _refresh_base_report(generation, state, pointer)
         base_hash = (
@@ -942,7 +1005,14 @@ def refresh_library(
             raise ValueError("base snapshot report hash is missing")
         base_snapshot = int(base_report.get("snapshot", 1))
         snapshot = int(state["snapshot"]) if retrying and state else base_snapshot + 1
-        existing_profile = _published_profile(generation, base_report)
+        # A legacy report names no profile; its export manifest does, until a refresh clears
+        # it. The journal keeps the profile resolved before anything was cleared.
+        recorded_profile = state.get("base_profile") if retrying and state else None
+        existing_profile = (
+            recorded_profile
+            if recorded_profile in {*VAULT_PROFILES, library_export.LEGACY_PROFILE}
+            else _published_profile(generation, base_report)
+        )
         profile = existing_profile if vault_profile is None else vault_profile
         profile_changed = profile != existing_profile
         working_budget = limits["max_output_bytes"] - FAILURE_RESERVE
@@ -974,14 +1044,15 @@ def refresh_library(
         if not retrying:
             # A fresh refresh starts from a fully verified snapshot. That check also proves every
             # non-receipt file is an owned derivative, so the export regeneration may clear it.
+            history_dir = generation / HISTORY
+            if (
+                history_dir.exists() or history_dir.is_symlink()
+            ) and not library_export.is_valid_history_dir(history_dir):
+                raise ValueError(
+                    "the published generation's history holds an unexpected entry; remove it "
+                    "before refreshing"
+                )
             verify_candidate(generation)
-            _write_snapshot_history(
-                generation,
-                base_snapshot,
-                base_report,
-                pointer,
-                report_sha256=base_hash,
-            )
         else:
             problems = _verify_refresh_base(generation, base_report)
             if problems:
@@ -989,7 +1060,8 @@ def refresh_library(
                     "the interrupted refresh left a state that cannot be resumed: "
                     + "; ".join(problems[:10])
                 )
-        manifest = {key: value for key, value in manifest.items() if key not in _RESUME_KEYS}
+        manifest = _without_resume(manifest)
+        history_path = generation / HISTORY / f"snapshot-{base_snapshot}-{base_hash[:12]}.json"
         report: dict[str, Any] = {
             "schema": REPORT_SCHEMA,
             "generation": str(generation),
@@ -1009,7 +1081,9 @@ def refresh_library(
                 "attempt": int(state.get("attempt", 0)) + 1 if retrying and state else 1,
             },
             "inherited_report": {
-                "path": str(generation / "report.json"),
+                # The base report.json is replaced on publication; history keeps it verbatim
+                # (with the pointer that published it), and sha256 is that report's own hash.
+                "path": str(history_path),
                 "sha256": base_hash,
                 "coverage_complete": base_report.get("coverage_complete", False),
                 "notice": "Prior source observations and unresolved coverage remain in this "
@@ -1024,21 +1098,17 @@ def refresh_library(
             "complete": False,
             "phase": "ingesting",
         }
-        retained_bytes = sum(
-            path.stat().st_size
-            for path in generation.rglob("*")
-            if path.is_file()
-            and path.relative_to(generation).parts[0]
-            in {"sources.json", "build-state.json", "report.json", HISTORY}
-        )
+        retained_bytes = 0
         planned_output_bytes = 0
         measured_database_bytes = 0
         next_size_check = 0.0
         measured_wal_bytes = 0
         changed_uids: set[str] = set()
         reindexed: list[str] = []
+        # Once exports are cleared or rewritten they stay dirty until the new pointer commits, so
+        # a retry never reuses an export whose profile or evidence differs from its report.
         exports_cleared = bool(retrying and state and state.get("exports_cleared"))
-        current_phase = "ingesting"
+        current_phase = "preparing"
         pending_report_sha256: str | None = None
 
         def check_bound(*, record: bool = False, bytes_written: int = 0) -> None:
@@ -1087,6 +1157,8 @@ def refresh_library(
                 "base_pointer": pointer,
                 "base_report_sha256": base_hash,
                 "manifest_hash": report["source_manifest_hash"],
+                "pending_manifest": manifest,
+                "base_profile": existing_profile,
                 "started_at": report["refresh"]["started_at"],
                 "updated_at": datetime.now(UTC).isoformat(),
                 "attempt": report["refresh"]["attempt"],
@@ -1099,6 +1171,23 @@ def refresh_library(
             private_json(state_path, value)
 
         try:
+            # Journal first: the history write below is the first change to the generation, and
+            # a stop after it must be recognized as an interrupted refresh, not a tampered one.
+            write_state("preparing")
+            _write_snapshot_history(
+                generation,
+                base_snapshot,
+                base_report,
+                pointer,
+                report_sha256=base_hash,
+            )
+            retained_bytes = sum(
+                path.stat().st_size
+                for path in generation.rglob("*")
+                if path.is_file()
+                and path.relative_to(generation).parts[0]
+                in {"sources.json", "build-state.json", "report.json", HISTORY}
+            )
             write_state("ingesting")
             emit({"stage": "ingest"})
             with Library(database, writable=True) as library, library.sql_progress(check_bound):
@@ -1146,6 +1235,7 @@ def refresh_library(
                     check_bound=check_bound,
                     report=report,
                     limits=limits,
+                    archive_scope=library.atomic,
                 )
                 check_bound()
                 reindexed = sorted(set(pending_before) | changed_uids)
@@ -1222,7 +1312,6 @@ def refresh_library(
                     raise ValueError(
                         "library export verification failed: " + "; ".join(problems[:10])
                     )
-                exports_cleared = False
                 library.connection.execute("PRAGMA busy_timeout=0")
                 try:
                     checkpoint = library.connection.execute(
@@ -1513,21 +1602,58 @@ def _verify_refresh_base(generation: Path, base_report: dict[str, Any]) -> list[
 def _prune_retired_generations(
     store_root: Path, keep: Path
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    generations = store_root / DIRECTORY / "generations"
+    """Remove only generations the ledger records as replaced by a later publication.
+
+    Staged candidates, failed builds kept for resume and builds still running were never
+    published, so they are never in the ledger and are left alone, as is anything retired before
+    the ledger existed. The current generation is never removed.
+    """
+    root = store_root / DIRECTORY
+    generations = root / "generations"
+    try:
+        retired = _read_retired(root)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        return [], [f"{RETIRED}: {error}"]
+    protected = {keep.name}
+    pointer = _pointer(store_root)
+    if pointer is not None:
+        protected.add(Path(str(pointer.get("generation", ""))).name)
     removed: list[dict[str, Any]] = []
     errors: list[str] = []
-    for entry in sorted(generations.iterdir()):
-        if entry.resolve() == keep.resolve():
-            continue
+    remaining: set[str] = set()
+    for name in sorted(retired - protected):
+        entry = generations / name
         try:
+            if not _GENERATION_NAME.fullmatch(name) or name in {".", ".."}:
+                raise ValueError("retired generation name is not a plain directory name")
+            if not entry.exists() and not entry.is_symlink():
+                continue
             if entry.is_symlink() or not entry.is_dir():
-                raise ValueError(f"retired generation is not a plain directory: {entry.name}")
+                raise ValueError(f"retired generation is not a plain directory: {name}")
             size = sum(path.stat().st_size for path in entry.rglob("*") if path.is_file())
             shutil.rmtree(entry)
-            removed.append({"generation": entry.name, "bytes": size})
+            removed.append({"generation": name, "bytes": size})
         except (OSError, ValueError) as error:
-            errors.append(f"{entry.name}: {error}")
+            errors.append(f"{name}: {error}")
+            remaining.add(name)
+    try:
+        private_json(root / RETIRED, {"schema": RETIRED_SCHEMA, "generations": sorted(remaining)})
+    except OSError as error:
+        errors.append(f"{RETIRED}: {error}")
     return removed, errors
+
+
+def _remove_abandoned_temporaries(generation: Path) -> None:
+    """Delete only the temporaries ``private_json`` names, in the generation and its history."""
+    for folder, pattern in (
+        (generation, _RECEIPT_TEMPORARY),
+        (generation / HISTORY, _HISTORY_TEMPORARY),
+    ):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for entry in folder.iterdir():
+            if pattern.fullmatch(entry.name) and entry.is_file() and not entry.is_symlink():
+                entry.unlink()
 
 
 def _is_refreshed_report(report: dict[str, Any]) -> bool:
@@ -1596,8 +1722,12 @@ def verify_candidate(generation: Path, *, reader: Library | None = None) -> dict
         else Library(generation / "library.sqlite") as library
     ):
         problems = library.verify(full=False)
+        if refreshed:
+            # No artifact hash binds a refreshed database file, and neither fingerprint covers
+            # stored revision payloads, so decode and check each one against its digest.
+            problems.extend(library.verify_objects())
         if problems:
-            raise ValueError("candidate database verification failed: " + "; ".join(problems))
+            raise ValueError("candidate database verification failed: " + "; ".join(problems[:10]))
         if refreshed:
             actual_record_fp = digest_json(
                 [
@@ -1665,4 +1795,31 @@ def publish_library(generation: Path, *, project_root: Path, store_root: Path) -
             # replacing that evidence with the pointer to another generation.
             private_json(state_path, {**state, "state": "published", "phase": "published"})
         private_json(root / POINTER, pointer)
+        if current and current.get("generation") != relative:
+            # Recorded after the commit: a stop here leaves a retired directory on disk, never
+            # an unpublished one marked for removal.
+            with contextlib.suppress(OSError, ValueError):
+                _record_retired(root, Path(str(current["generation"])).name, generation.name)
         return {"changed": True, **pointer}
+
+
+def _read_retired(root: Path) -> set[str]:
+    path = root / RETIRED
+    if path.is_symlink():
+        raise ValueError("retired-generation ledger cannot be a symlink")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    if (
+        not isinstance(value, dict)
+        or value.get("schema") != RETIRED_SCHEMA
+        or not isinstance(value.get("generations"), list)
+    ):
+        raise ValueError("unknown retired-generation ledger")
+    return {name for name in value["generations"] if isinstance(name, str)}
+
+
+def _record_retired(root: Path, retired: str, published: str) -> None:
+    names = (_read_retired(root) | {retired}) - {published}
+    private_json(root / RETIRED, {"schema": RETIRED_SCHEMA, "generations": sorted(names)})

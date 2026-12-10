@@ -128,11 +128,15 @@ cce library verify --store-root /private/store --project-root /private/project
   `history/snapshot-N-<hash>.json` (bounded to the 32 most recent snapshots).
   To verify the live contents of a WAL-mode database, refreshed reports use `database_verification: "logical"`: `verify_candidate`
   and `cce library verify` check artifact SHA-256 digests, `verify_export`,
-  database structural integrity, and recomputed `record_fingerprint` and
-  `evidence_fingerprint` values against the live store.
-- **Retired generations.** Pass `--prune-retired` to delete older retired
-  generation directories under `library-all/generations/` after the new
-  snapshot publishes successfully.
+  database structural integrity, every stored revision payload against its
+  digest, and recomputed `record_fingerprint` and `evidence_fingerprint` values
+  against the live store.
+- **Retired generations.** Pass `--prune-retired` to delete retired generation
+  directories under `library-all/generations/` after the new snapshot publishes
+  successfully. A generation counts as retired only once publication has
+  replaced it; publication records it in `library-all/retired-generations.json`.
+  Staged or failed candidates and builds still running are never removed, nor
+  are generations retired before that ledger existed.
 
 ## Browse as a wiki
 

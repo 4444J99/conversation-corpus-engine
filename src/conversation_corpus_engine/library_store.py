@@ -425,6 +425,7 @@ def _has_finding(findings: Any) -> bool:
 class Library:
     def __init__(self, path: Path, *, writable: bool = False, immutable: bool = False) -> None:
         self._read_lease: finalize | None = None
+        self._atomic = False
         self.path = path.resolve()
         self.writable = writable
         if not self.path.is_file():
@@ -552,6 +553,33 @@ class Library:
             raise ValueError("knowledge library is read-only")
 
     @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """Commit every put made inside this scope together, or roll all of them back.
+
+        ``put`` normally commits each record. Inside the scope those commits are deferred, so a
+        caller that rejects its source after reading it (for example a file that changed during
+        the read) leaves no record of that read behind.
+        """
+        self._write()
+        if self._atomic:
+            raise ValueError("library atomic scopes do not nest")
+        self.connection.commit()
+        self.connection.execute("BEGIN")
+        self._atomic = True
+        try:
+            yield
+        except BaseException:
+            self._atomic = False
+            self.connection.rollback()
+            raise
+        self._atomic = False
+        self.connection.commit()
+
+    def _unit(self) -> Any:
+        """One put's transaction: its own commit, or a part of the enclosing atomic scope."""
+        return nullcontext() if self._atomic else self.connection
+
+    @contextmanager
     def sql_progress(self, check_callback: Any, *, instructions: int = 10000) -> Iterator[None]:
         """Interrupt long SQL when its budget callback raises; preserve nested scopes.
 
@@ -620,7 +648,8 @@ class Library:
         if previous is not None and previous["current_digest"] == digest:
             self._store_capture_summary(payload, digest)
             self._observations(uid, observations)
-            self.connection.commit()
+            if not self._atomic:
+                self.connection.commit()
             return {
                 "uid": uid,
                 "version": previous["current_version"],
@@ -638,7 +667,7 @@ class Library:
                 if observation_only
                 else ("lower_body_coverage" if downgrade else "prior_observation")
             )
-            with self.connection:
+            with self._unit():
                 self.connection.execute(
                     "INSERT OR IGNORE INTO objects VALUES (?,?,?)",
                     (digest, zlib.compress(raw), len(raw)),
@@ -677,7 +706,7 @@ class Library:
             or payload["provenance"].get("source_file")
             or ""
         )
-        with self.connection:
+        with self._unit():
             self.connection.execute(
                 "INSERT OR IGNORE INTO objects VALUES (?,?,?)",
                 (digest, zlib.compress(raw), len(raw)),
@@ -1574,16 +1603,19 @@ class Library:
                     problems.append(
                         "web capture search provenance is missing or invalid: " + row["uid"]
                     )
-            for row in self.connection.execute("SELECT digest,payload,raw_bytes FROM objects"):
-                if check_callback:
-                    check_callback()
-                try:
-                    raw = zlib.decompress(row["payload"])
-                    if (
-                        hashlib.sha256(raw).hexdigest() != row["digest"]
-                        or len(raw) != row["raw_bytes"]
-                    ):
-                        problems.append(f"revision object hash mismatch: {row['digest']}")
-                except zlib.error:
-                    problems.append(f"unreadable revision object: {row['digest']}")
+            problems.extend(self.verify_objects(check_callback=check_callback))
+        return problems
+
+    def verify_objects(self, *, check_callback: Any = None) -> list[str]:
+        """Decompress every stored revision payload and check it against its recorded digest."""
+        problems = []
+        for row in self.connection.execute("SELECT digest,payload,raw_bytes FROM objects"):
+            if check_callback:
+                check_callback()
+            try:
+                raw = zlib.decompress(row["payload"])
+                if hashlib.sha256(raw).hexdigest() != row["digest"] or len(raw) != row["raw_bytes"]:
+                    problems.append(f"revision object hash mismatch: {row['digest']}")
+            except zlib.error:
+                problems.append(f"unreadable revision object: {row['digest']}")
         return problems

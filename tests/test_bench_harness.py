@@ -522,6 +522,14 @@ def test_missing_library_and_bad_queries_are_usage_errors_and_create_nothing(
     assert code == 2
 
 
+def test_a_directory_without_a_published_library_is_a_usage_error(bench, capsys, tmp_path):
+    empty = tmp_path / "not-a-store"
+    empty.mkdir()
+    code, out = run(bench, capsys, *fast(empty))
+    assert code == 2 and out.out == "" and "library" in out.err
+    assert list(empty.iterdir()) == []
+
+
 def test_cli_prints_json_and_exits_by_threshold_with_a_fresh_cold_process(synthetic):
     environment = dict(os.environ)
     source = str(ROOT / "src")

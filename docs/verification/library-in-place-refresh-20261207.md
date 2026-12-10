@@ -13,13 +13,20 @@ pip install -e ".[dev]"
 Run an in-place refresh against an existing published library store:
 
 ```sh
-cce library refresh --store-root /private/store --project-root /private/project [--manifest /private/library-sources.json] [--vault-profile none|cards|full] [--prune-retired]
+cce library refresh --store-root /private/store --project-root /private/project
 cce library verify --store-root /private/store --project-root /private/project
 ```
 
-- `--manifest` defaults to the published generation's recorded `sources.json` (except when that generation was created from a partial `resume_generation` manifest, which requires an explicit complete manifest).
-- `--vault-profile` defaults to the published generation's active profile (`none`, `cards`, `full`, or a Zettel-free `legacy` layout).
-- `--prune-retired` is opt-in and deletes older retired generation directories under `library-all/generations/` only after the refreshed snapshot publishes successfully.
+The same refresh with every optional flag, switching the vault to cards:
+
+```sh
+cce library refresh --store-root /private/store --project-root /private/project \
+  --manifest /private/library-sources.json --vault-profile cards --prune-retired
+```
+
+- `--manifest` defaults to the published generation's recorded `sources.json` (except when that generation was created from a partial `resume_generation` manifest, which requires an explicit complete manifest). While an interrupted refresh is pending, the default is that attempt's own manifest, recorded in the refresh journal. The default is selected again under the refresh lock, and a manifest that changed in between is refused.
+- `--vault-profile` takes `none`, `cards` or `full` and defaults to the published generation's active profile (`none`, `cards`, `full`, or a Zettel-free `legacy` layout).
+- `--prune-retired` is opt-in. After the refreshed snapshot publishes it deletes only generations recorded in `library-all/retired-generations.json`, which publication writes when it replaces the current generation. Staged or failed candidates and builds in progress are never recorded there and are kept.
 
 ## Verified behavior
 
