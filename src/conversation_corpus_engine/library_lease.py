@@ -100,10 +100,18 @@ def read_lease(root: Path) -> Iterator[None]:
 
 
 def generation_store(path: Path) -> Path | None:
-    """Find the lease root for an explicit generation, database or derivative path."""
+    """Find the lease root for an explicit generation, database or derivative path.
+
+    Directories are matched by identity, not spelling: ``resolve`` keeps the caller's case, so on
+    a case-insensitive volume ``LIBRARY-ALL/Generations`` names the published generations too.
+    """
     for parent in path.expanduser().resolve().parents:
-        if parent.name == "generations" and parent.parent.name == DIRECTORY:
-            return parent.parent
+        root = parent.parent.parent / DIRECTORY
+        try:
+            if parent.samefile(root / "generations"):
+                return root
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # Any other error propagates: an unclassified path must not skip the lease.
     return None
 
 

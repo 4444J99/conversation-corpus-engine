@@ -361,6 +361,103 @@ def test_refresh_lease_waits_for_existing_readers_and_refuses_new_readers(
     reader.close()
 
 
+def _case_insensitive(directory: Path) -> bool:
+    probe = directory / "case-probe"
+    probe.touch()
+    try:
+        return (directory / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
+_MISCASED = [
+    ("library-all", "LIBRARY-ALL"),
+    ("generations", "Generations"),
+    ("library-all/generations", "Library-All/GENERATIONS"),
+]
+
+
+@pytest.mark.parametrize(("canonical", "variant"), _MISCASED)
+def test_miscased_generation_path_takes_the_reader_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, canonical: str, variant: str
+) -> None:
+    if not _case_insensitive(tmp_path):
+        pytest.skip("needs a case-insensitive volume")
+    _, store, _, _, _, generation = _publish_initial(tmp_path)
+    miscased = Path(str(generation).replace(f"/{canonical}/", f"/{variant}/"))
+    database = miscased / "library.sqlite"
+    assert miscased != generation and database.is_file()
+
+    monkeypatch.setattr(library_lease, "READER_DRAIN_SECONDS", 0.05)
+    reader, *_ = archive_read_library.open_target(database)
+    with (
+        reader,
+        pytest.raises(ValueError, match="readers did not close"),
+        library_lease.refresh_lease(store / DIRECTORY),
+    ):
+        pytest.fail("the mis-cased reader held no lease")
+
+    with library_lease.refresh_lease(store / DIRECTORY):
+        for target in (database, miscased, store / "LIBRARY-ALL"):
+            with pytest.raises(library_lease.RefreshInProgress):
+                archive_read_library.open_target(target)
+        with pytest.raises(library_lease.RefreshInProgress):
+            archive_read_library.locate(miscased)
+        with (
+            pytest.raises(library_lease.RefreshInProgress),
+            library_lease.read_generation_lease(miscased),
+        ):
+            pytest.fail("the mis-cased generation was not leased")
+    assert library_lease.generation_store(database) == store / DIRECTORY
+
+
+@pytest.mark.parametrize(("canonical", "variant"), _MISCASED)
+def test_miscased_generation_path_refuses_an_interrupted_refresh(
+    tmp_path: Path, canonical: str, variant: str
+) -> None:
+    if not _case_insensitive(tmp_path):
+        pytest.skip("needs a case-insensitive volume")
+    project, store, _, documents, manifest, generation = _publish_initial(tmp_path)
+    (documents / "note.md").write_text("# Note\n\n" + _prose("pending-change"), encoding="utf-8")
+
+    def interrupt(event: dict[str, Any]) -> None:
+        if event["stage"] == "index_blocks":
+            raise RuntimeError("synthetic interruption")
+
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        refresh_library(manifest, project_root=project, store_root=store, progress=interrupt)
+
+    miscased = Path(str(generation).replace(f"/{canonical}/", f"/{variant}/"))
+    for target in (generation, miscased):
+        with pytest.raises(library_lease.RefreshInProgress):
+            archive_read_library.open_target(target / "library.sqlite")
+        with (
+            pytest.raises(library_lease.RefreshInProgress),
+            library_lease.read_generation_lease(target),
+        ):
+            pytest.fail("the pending generation was readable")
+
+
+def test_distinct_case_variant_directory_is_not_a_published_generation(tmp_path: Path) -> None:
+    if _case_insensitive(tmp_path):
+        pytest.skip("needs a case-sensitive volume")
+    (tmp_path / DIRECTORY / "generations").mkdir(parents=True)
+    other = tmp_path / "LIBRARY-ALL" / "generations" / "unrelated"
+    other.mkdir(parents=True)
+    assert library_lease.generation_store(other / "library.sqlite") is None
+
+
+def test_unclassifiable_generation_path_is_not_read_without_a_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(self: Path, other: Path) -> bool:
+        raise PermissionError("synthetic stat refusal")
+
+    monkeypatch.setattr(Path, "samefile", refuse)
+    with pytest.raises(PermissionError, match="synthetic stat refusal"):
+        library_lease.read_generation_lease(tmp_path / "library.sqlite")
+
+
 def test_new_generation_publication_keeps_readers_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
