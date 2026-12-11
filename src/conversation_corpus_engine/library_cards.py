@@ -29,6 +29,7 @@ from typing import Any
 
 from .corpus_store import require_git_private
 from .library_export import _absolute, _no_symlinks, _safe_relative
+from .library_lease import generation_store
 from .library_note_text import WINGS, check, safe_uid
 from .library_store import Library
 from .library_vault import PROFILE_CARDS, plan_vault
@@ -57,14 +58,31 @@ def _file_sha256(path: Path) -> str:
     return _sha256(path.read_bytes())
 
 
+def _is_or_is_under(path: Path, directory: Path) -> bool:
+    """Whether `path` is `directory` or lies below it, matched by identity as well as spelling."""
+    for candidate in (path, *path.parents):
+        if candidate == directory:
+            return True
+        try:
+            if candidate.samefile(directory):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # Any other error propagates: an unclassified path is never written to.
+    return False
+
+
 def _refuse_library_store(out: Path, store_root: Path | None) -> None:
+    # The names catch a generations tree that does not exist yet; identity catches another
+    # spelling of one that does (a case-insensitive volume).
     for ancestor in (out, *out.parents):
         if ancestor.parent.name == "generations" and ancestor.parent.parent.name == "library-all":
             raise ValueError(_REFUSE_STORE)
+    if generation_store(out) is not None:
+        raise ValueError(_REFUSE_STORE)
     if store_root is not None:
         store = Path(os.path.realpath(store_root))
         target = Path(os.path.realpath(out))
-        if target == store or store in target.parents or target in store.parents:
+        if _is_or_is_under(target, store) or _is_or_is_under(store, target):
             raise ValueError(_REFUSE_STORE)
 
 
