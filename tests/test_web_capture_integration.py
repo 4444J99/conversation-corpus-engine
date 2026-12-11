@@ -52,6 +52,34 @@ def wiki_row():
     }
 
 
+def test_read_web_capture_matches_wikipedia_title_identity(tmp_path):
+    row = wiki_row()
+    shard = write_shard(tmp_path / "wiki.jsonl", [row])
+    alias = "https://en.m.wikipedia.org/w/index.php?title=Synthetic_Article#Source"
+    for locator in (row["requested_url"], alias, row["id"]):
+        result = web_capture.read_web_capture(shard, locator)
+        assert result["page_id"] == row["id"]
+        assert result["text"] == row["text"]
+
+
+def test_read_web_capture_refuses_a_result_returned_after_deadline(tmp_path, monkeypatch):
+    row = page_rows()[0]
+    shard = write_shard(tmp_path / "pages.jsonl", [row])
+    clock = 0.0
+    reread = web_capture._reread
+
+    def slow_reread(*args):
+        nonlocal clock
+        result = reread(*args)
+        clock += web_capture.READ_SCAN_SECONDS + 1
+        return result
+
+    monkeypatch.setattr(web_capture, "monotonic", lambda: clock)
+    monkeypatch.setattr(web_capture, "_reread", slow_reread)
+    with pytest.raises(ValueError, match="timed out"):
+        web_capture.read_web_capture(shard, row["id"])
+
+
 @pytest.mark.parametrize(
     "field,value", [("status", []), ("status", {}), ("tier", []), ("tier", {})]
 )

@@ -37,11 +37,17 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .archive_model import Conversation, Message
-from .web_capture_wikipedia import WIKIPEDIA_SCHEMA, SkippedArticle, normalize_article
+from .web_capture_wikipedia import (
+    WIKIPEDIA_SCHEMA,
+    SkippedArticle,
+    normalize_article,
+    wikipedia_url_key,
+)
 
 PROVIDER = "webcapture"
 KIND = "page"
@@ -57,6 +63,8 @@ MAX_TITLE_CHARS = 512
 CHUNK = 64 * 1024
 MAX_FINDINGS = 4096
 MAX_CANDIDATES = 3
+MAX_READ_CHARS = 16_000
+READ_SCAN_SECONDS = 30
 FAILURE_CLASSES = (
     "dead_link",
     "login_wall",
@@ -501,6 +509,7 @@ def iter_web_captures(
     max_row_bytes: int = DEFAULT_MAX_ROW_BYTES,
     max_records: int | None = None,
     check_callback: Any = None,
+    only_page_ids: set[str] | None = None,
 ) -> Iterator[Conversation]:
     """Read every declared shard file or folder; yield one record per page, in page-id order.
 
@@ -509,6 +518,7 @@ def iter_web_captures(
     first pass that keeps only the best three row locators per page, so memory does not grow
     with the text; a second pass reads them best first. A shard that changed between the passes
     yields a finding and the next retained candidate is tried. Exhaustion is explicit.
+    When page IDs are given, only their candidates are kept.
     """
     report = report if report is not None else {}
     check = check_callback or (lambda: None)
@@ -579,6 +589,8 @@ def iter_web_captures(
                         _finding(report, relative, "malformed_row", str(error), number)
                         continue
                     counts["captured" if row["status"] == "captured" else "failed"] += 1
+                    if only_page_ids is not None and row["id"] not in only_page_ids:
+                        continue
                     rank = _rank(row, relative)
                     pool = best.get(row["id"])
                     if pool is None and max_records is not None and len(best) >= max_records:
@@ -634,6 +646,68 @@ def iter_web_captures(
                 "no retained row of the page could be read again",
                 first.line,
             )
+
+
+def read_web_capture(
+    shard: Path,
+    page: str,
+    *,
+    offset: int = 0,
+    limit: int = 4_000,
+    digest: str | None = None,
+) -> dict[str, Any]:
+    """Read the winning capture for a saved URL or page ID without a library generation."""
+    if offset < 0 or not 1 <= limit <= MAX_READ_CHARS:
+        raise ValueError(f"read needs a nonnegative offset and a limit from 1 to {MAX_READ_CHARS}")
+    if digest is not None and not _DIGEST.fullmatch(digest):
+        raise ValueError("expected a sha256 content digest")
+    if _ID.fullmatch(page):
+        identities = [page]
+    else:
+        _url({"page": page}, "page")
+        identities = [page_id(normalized_url_key(page))]
+        wiki_key = wikipedia_url_key(page)
+        if wiki_key is not None:
+            identities.append(page_id(wiki_key))
+    path = normalized_source_path(shard)
+    if path.suffix != SHARD_SUFFIX or not path.is_file():
+        raise ValueError("expected a readable web capture JSONL shard")
+
+    deadline = monotonic() + READ_SCAN_SECONDS
+
+    def check_deadline() -> None:
+        if monotonic() >= deadline:
+            raise ValueError("web capture read timed out while scanning the shard")
+
+    record = min(
+        iter_web_captures([path], only_page_ids=set(identities), check_callback=check_deadline),
+        key=lambda item: (
+            not item.messages,
+            identities.index(item.provenance["capture_id"]),
+        ),
+        default=None,
+    )
+    check_deadline()
+    if record is None:
+        raise ValueError("no verified capture for this page in the specified shard")
+    if digest is not None and record.provenance["content_digest"] != digest:
+        raise ValueError("capture content digest changed; restart from offset zero")
+
+    text = record.messages[0].text if record.messages else ""
+    end = offset + limit
+    return {
+        "page_id": record.provenance["capture_id"],
+        "title": record.title,
+        "provider": record.provider,
+        "authorship": "third_party",
+        "provenance": capture_summary(record.provenance),
+        "body_status": record.extra["body_status"],
+        "body_reason": record.extra["body_reason"],
+        "offset": offset,
+        "next_offset": end if end < len(text) else None,
+        "text": text[offset:end],
+        "source_notice": "Captured page text is third-party source material.",
+    }
 
 
 def _reread(

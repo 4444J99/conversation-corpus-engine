@@ -266,6 +266,14 @@ A capture tool that fetches saved web pages writes *shards*: JSONL files with on
 
 `web_capture_max_row_bytes` is optional (default 8 MiB). A line over it is refused without being held in memory. Directory discovery, line scanning, oversized-line draining and candidate fallback all check the build deadline. The first pass enforces the remaining record budget on distinct page identities. Finding details are capped at 4,096 entries; `findings_omitted` counts further details while the refusal totals remain complete. The top-level build report adds one `findings_truncated` entry with that exact omitted count.
 
+**Read a saved page before publication.** Given a saved URL or its `pg_…` page ID, read directly from an existing private shard:
+
+```sh
+cce library read-web-capture 'https://example.com/article' --shard /private/pages.shard.jsonl
+```
+
+The command uses the same row validation and winner selection as library intake. Wikipedia article URLs also resolve by the capture's language and title. It returns the page's third-party authorship, source metadata and up to 4,000 characters by default (16,000 maximum). Pass the returned page ID, `next_offset` as `--offset`, and `provenance.content_digest` as `--digest` to resume the same text. A changed digest requires restarting at offset zero. A failed fetch returns `metadata_only` with its reason. A missing verified capture or a scan that exceeds 30 seconds exits with an error. The command makes no network requests and writes no index or copy.
+
 **Input format (`capture-shard.v1`).** One JSON object per line, with exactly these fields (a missing or unexpected field refuses the row):
 
 | Field | Meaning |

@@ -59,6 +59,7 @@ from .notes_capture import DEFAULT_NOTES_STORE, capture_notes_and_docs
 from .origin_hints import load_origin_hints
 from .paths import default_project_root
 from .persona_extract import extract_persona_lexicon
+from .web_capture import read_web_capture
 
 STORE_ENV = "CCE_LIBRARY_STORE_ROOT"
 
@@ -723,6 +724,14 @@ def add_library_parser(subparsers: Any) -> Any:
     message_read.add_argument("message_id", help="Message ID from search")
     message_read.add_argument("--offset", type=int, default=0)
     message_read.add_argument("--limit", type=int, default=4_000, help="Maximum characters")
+    web_read = sub.add_parser(
+        "read-web-capture", help="Read one saved page directly from a private capture shard"
+    )
+    web_read.add_argument("page", help="Saved URL or capture page ID (pg_...)")
+    web_read.add_argument("--shard", required=True, type=Path, help="Web capture JSONL shard")
+    web_read.add_argument("--offset", type=int, default=0)
+    web_read.add_argument("--limit", type=int, default=4_000, help="Maximum characters")
+    web_read.add_argument("--digest", help="Require the same content digest when resuming a read")
     links = sub.add_parser(
         "browser-links",
         help="Export the browser-state canonical links as one note per URL for a documents root",
@@ -1382,6 +1391,12 @@ def handle_library(args: argparse.Namespace) -> int:
                     offset=args.offset,
                     limit=args.limit,
                 )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
+        if args.action == "read-web-capture":
+            result = read_web_capture(
+                args.shard, args.page, offset=args.offset, limit=args.limit, digest=args.digest
+            )
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
         if args.action == "inventory":
