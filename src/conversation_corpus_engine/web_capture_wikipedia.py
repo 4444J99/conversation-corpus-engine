@@ -123,20 +123,17 @@ def _body(row: dict[str, Any], *, present: bool, digest_field: str) -> str:
     return body
 
 
-def _wiki_identity(row: dict[str, Any], requested: str) -> None:
-    lang = _text(row.get("lang"), "lang")
-    _require(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", lang) is not None, "invalid Wikipedia language")
+def wikipedia_url_key(requested: str) -> str | None:
+    """Return the producer key for a Wikipedia article URL."""
     parts = urlsplit(requested)
-    _require(
-        parts.hostname in (f"{lang}.wikipedia.org", f"{lang}.m.wikipedia.org")
-        and row["api_host"] == f"{lang}.wikipedia.org",
-        "Wikipedia host does not match language",
-    )
-    title = _text(row["requested_title"], "requested_title")
-    _require(row["key"] == f"wikipedia:{lang}:{title}", "Wikipedia key does not match title")
+    host = re.fullmatch(r"([a-z]+(?:-[a-z]+)*)(?:\.m)?\.wikipedia\.org", parts.hostname or "")
+    if host is None:
+        return None
     params = {
         key.lower(): value for key, value in parse_qs(parts.query, keep_blank_values=True).items()
     }
+    if params.keys() & {"search", "fulltext"}:
+        return None
     if parts.path.startswith("/wiki/"):
         raw_title = unquote(parts.path[len("/wiki/") :])
     elif parts.path.startswith(("/w/index.php/", "/index.php/")):
@@ -146,11 +143,23 @@ def _wiki_identity(row: dict[str, Any], requested: str) -> None:
     else:
         raw_title = ""
     normalized = unicodedata.normalize("NFC", " ".join(raw_title.replace("_", " ").split()))
+    if not normalized:
+        return None
     head = normalized[:1].upper()
     normalized = (head if len(head) == 1 else normalized[:1]) + normalized[1:]
+    return f"wikipedia:{host[1]}:{normalized}"
+
+
+def _wiki_identity(row: dict[str, Any], requested: str) -> None:
+    lang = _text(row.get("lang"), "lang")
+    _require(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", lang) is not None, "invalid Wikipedia language")
     _require(
-        normalized == title and not params.keys() & {"search", "fulltext"},
-        "Wikipedia requested URL does not match title",
+        row["api_host"] == f"{lang}.wikipedia.org", "Wikipedia API host does not match language"
+    )
+    title = _text(row["requested_title"], "requested_title")
+    _require(row["key"] == f"wikipedia:{lang}:{title}", "Wikipedia key does not match title")
+    _require(
+        wikipedia_url_key(requested) == row["key"], "Wikipedia requested URL does not match title"
     )
 
 

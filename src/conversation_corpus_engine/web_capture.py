@@ -42,7 +42,12 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .archive_model import Conversation, Message
-from .web_capture_wikipedia import WIKIPEDIA_SCHEMA, SkippedArticle, normalize_article
+from .web_capture_wikipedia import (
+    WIKIPEDIA_SCHEMA,
+    SkippedArticle,
+    normalize_article,
+    wikipedia_url_key,
+)
 
 PROVIDER = "webcapture"
 KIND = "page"
@@ -504,7 +509,7 @@ def iter_web_captures(
     max_row_bytes: int = DEFAULT_MAX_ROW_BYTES,
     max_records: int | None = None,
     check_callback: Any = None,
-    only_page_id: str | None = None,
+    only_page_ids: set[str] | None = None,
 ) -> Iterator[Conversation]:
     """Read every declared shard file or folder; yield one record per page, in page-id order.
 
@@ -513,7 +518,7 @@ def iter_web_captures(
     first pass that keeps only the best three row locators per page, so memory does not grow
     with the text; a second pass reads them best first. A shard that changed between the passes
     yields a finding and the next retained candidate is tried. Exhaustion is explicit.
-    When a page ID is given, only its candidates are kept.
+    When page IDs are given, only their candidates are kept.
     """
     report = report if report is not None else {}
     check = check_callback or (lambda: None)
@@ -584,7 +589,7 @@ def iter_web_captures(
                         _finding(report, relative, "malformed_row", str(error), number)
                         continue
                     counts["captured" if row["status"] == "captured" else "failed"] += 1
-                    if only_page_id is not None and row["id"] != only_page_id:
+                    if only_page_ids is not None and row["id"] not in only_page_ids:
                         continue
                     rank = _rank(row, relative)
                     pool = best.get(row["id"])
@@ -657,10 +662,13 @@ def read_web_capture(
     if digest is not None and not _DIGEST.fullmatch(digest):
         raise ValueError("expected a sha256 content digest")
     if _ID.fullmatch(page):
-        identity = page
+        identities = [page]
     else:
         _url({"page": page}, "page")
-        identity = page_id(normalized_url_key(page))
+        identities = [page_id(normalized_url_key(page))]
+        wiki_key = wikipedia_url_key(page)
+        if wiki_key is not None:
+            identities.append(page_id(wiki_key))
     path = normalized_source_path(shard)
     if path.suffix != SHARD_SUFFIX or not path.is_file():
         raise ValueError("expected a readable web capture JSONL shard")
@@ -671,9 +679,15 @@ def read_web_capture(
         if monotonic() >= deadline:
             raise ValueError("web capture read timed out while scanning the shard")
 
-    record = next(
-        iter_web_captures([path], only_page_id=identity, check_callback=check_deadline), None
+    record = min(
+        iter_web_captures([path], only_page_ids=set(identities), check_callback=check_deadline),
+        key=lambda item: (
+            not item.messages,
+            identities.index(item.provenance["capture_id"]),
+        ),
+        default=None,
     )
+    check_deadline()
     if record is None:
         raise ValueError("no verified capture for this page in the specified shard")
     if digest is not None and record.provenance["content_digest"] != digest:
@@ -682,7 +696,7 @@ def read_web_capture(
     text = record.messages[0].text if record.messages else ""
     end = offset + limit
     return {
-        "page_id": identity,
+        "page_id": record.provenance["capture_id"],
         "title": record.title,
         "provider": record.provider,
         "authorship": "third_party",

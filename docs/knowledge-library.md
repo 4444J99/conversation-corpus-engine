@@ -272,7 +272,7 @@ A capture tool that fetches saved web pages writes *shards*: JSONL files with on
 cce library read-web-capture 'https://example.com/article' --shard /private/pages.shard.jsonl
 ```
 
-The command uses the same row validation and winner selection as library intake. It returns the page's third-party authorship, source metadata and up to 4,000 characters by default (16,000 maximum). Pass the returned `next_offset` as `--offset` and the returned `provenance.content_digest` as `--digest` to resume the same text. A changed digest requires restarting at offset zero. A failed fetch returns `metadata_only` with its reason. A missing verified capture or a scan that exceeds 30 seconds exits with an error. The command makes no network requests and writes no index or copy.
+The command uses the same row validation and winner selection as library intake. Wikipedia article URLs also resolve by the capture's language and title. It returns the page's third-party authorship, source metadata and up to 4,000 characters by default (16,000 maximum). Pass the returned page ID, `next_offset` as `--offset`, and `provenance.content_digest` as `--digest` to resume the same text. A changed digest requires restarting at offset zero. A failed fetch returns `metadata_only` with its reason. A missing verified capture or a scan that exceeds 30 seconds exits with an error. The command makes no network requests and writes no index or copy.
 
 **Input format (`capture-shard.v1`).** One JSON object per line, with exactly these fields (a missing or unexpected field refuses the row):
 
