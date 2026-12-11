@@ -114,6 +114,57 @@ def page_rows() -> list[dict[str, Any]]:
     return [make_row(url, text, at, title=title) for url, title, text, at in PAGES]
 
 
+def test_read_web_capture_uses_saved_url_and_pins_the_next_page(tmp_path, capsys):
+    url, title, text, stamp = PAGES[0]
+    row = make_row(url, text, stamp, title=title)
+    failure = failed_row(url, "timeout", "2026-03-04T00:00:00Z")
+    shard = write_shard(tmp_path / "pages.jsonl", [row, failure, *page_rows()[1:]])
+    before = shard.read_bytes()
+
+    def read(page, *flags):
+        args = build_parser().parse_args(
+            ["library", "read-web-capture", page, "--shard", str(shard), *flags]
+        )
+        return handle_library(args)
+
+    assert read(url + "?utm_source=example#section", "--limit", "12") == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["page_id"] == row["id"]
+    assert first["body_status"] == "full"
+    assert first["authorship"] == "third_party"
+    assert first["provenance"]["content_digest"] == row["content_digest"]
+    assert first["next_offset"] == 12
+    assert read(row["id"], "--offset", "12", "--digest", row["content_digest"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert first["text"] + second["text"] == text
+    assert second["next_offset"] is None
+    assert shard.read_bytes() == before
+
+    write_shard(shard, [make_row(url, "Revised page", failure["captured_at"])])
+    assert read(row["id"], "--offset", "12", "--digest", row["content_digest"]) == 2
+    outcome = capsys.readouterr()
+    assert not outcome.out
+    assert "digest" in outcome.err
+
+
+def test_read_web_capture_distinguishes_attempts_from_absent_pages(tmp_path, capsys):
+    url, _, _, stamp = PAGES[0]
+    shard = write_shard(tmp_path / "pages.jsonl", [failed_row(url, "dead_link", stamp)])
+    parser = build_parser()
+
+    args = parser.parse_args(["library", "read-web-capture", url, "--shard", str(shard)])
+    assert handle_library(args) == 0
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["body_status"] == "metadata_only"
+    assert failure["body_reason"] == "dead_link"
+    assert failure["text"] == ""
+    assert failure["next_offset"] is None
+
+    args.page = PAGES[1][0]
+    assert handle_library(args) == 2
+    assert "no verified capture" in capsys.readouterr().err
+
+
 def setup(tmp_path: Path, name: str = "work") -> tuple[Path, Path, Path]:
     base = tmp_path / name
     project, store, shards = base / "project", base / "store", base / "shards"
