@@ -23,6 +23,7 @@ Register a private store through the existing `cce corpus-store register` interf
 
 ```sh
 cce library build --manifest /private/library-sources.json --project-root /private/project --store-root /private/store --publish
+cce library refresh --store-root /private/store --project-root /private/project --manifest /private/library-sources.json --prune-retired
 cce library build --manifest /private/library-sources.json --project-root /private/project --store-root /private/store --vault-profile cards
 cce library export-cards --store-root /private/store --out /private/reading/cards --limit-notes 10000
 cce library status --store-root /private/store
@@ -77,6 +78,65 @@ Unavailable stores, unreadable pointers and mounts that disappear during pointer
 lookup report an unavailable-store error. An accessible store with no published
 pointer still reports that no generation has been published. Read paths never
 create a missing store.
+
+### In-place incremental refresh (one corpus copy)
+
+`cce library refresh` updates the published generation's database and derived
+surfaces in place so the device retains one corpus copy instead of staging a
+second SQLite database under `library-all/generations/`:
+
+```sh
+cce library refresh --store-root /private/store --project-root /private/project
+cce library refresh --store-root /private/store --project-root /private/project --manifest /private/library-sources.json --prune-retired
+cce library verify --store-root /private/store --project-root /private/project
+```
+
+- **Manifest and profile defaults.** `--manifest` is optional and defaults to
+  the published generation's recorded `sources.json` (unless that generation was
+  built from a partial `resume_generation` manifest, which requires an explicit
+  complete `--manifest`). `--vault-profile` defaults to preserving the
+  published generation's existing profile (`none`, `cards`, or `full`; a legacy
+  export without reviewed Zettels is also preserved). Legacy exports carrying
+  reviewed Zettels and `v1` (`cce.knowledge-library.v1`) stores are refused before
+  mutating the database.
+- **Single-copy mutation and canonical history.** Refresh serializes writers
+  with `library-all/publication.lock` and opens the live `library.sqlite` in WAL
+  mode. Ingestion appends revisions, source objects, snapshots, and observations
+  using the same adapters and reconciliation rules as `build`. It reindexes
+  records whose current revision changed or whose index needs repair.
+- **Published reads.** CLI, MCP, HTTP, and other published readers hold a
+  shared lease on `library-all` until they close their reader. Refresh blocks
+  new readers and waits up to five seconds for existing readers to close
+  before taking the exclusive lease. During that wait or during mutation, reads
+  return a “refresh in progress” error. The HTTP server returns 503 for library
+  requests. Publishing a separate candidate generation leaves reads available.
+  A read-only store requires no lock-file setup.
+- **Interruption and retry.** `library-all/refresh-state.json` keeps readers
+  out after the refresh process stops and releases its lease. Once
+  `current.json` carries the journal's new report hash, the snapshot is
+  available, including when the process stopped before recording completion.
+  Re-running `cce library refresh` repairs unfinished indexing, regenerates
+  cleared exports and completes publication.
+- **Upgrade before refreshing.** Older installed readers hold no lease.
+  Install this version and restart long-running servers before the first
+  in-place refresh. External readers that open the SQLite or export files
+  directly must participate in the lease or use a separately exported copy.
+- **Logical verification and snapshot history.** Before export regeneration, the
+  owned reading derivatives of the generation are cleared (keeping receipts,
+  database sidecars, and `history/`) and rewritten in place when evidence or the
+  requested profile changed. Prior snapshot reports are retained in
+  `history/snapshot-N-<hash>.json` (bounded to the 32 most recent snapshots).
+  To verify the live contents of a WAL-mode database, refreshed reports use `database_verification: "logical"`: `verify_candidate`
+  and `cce library verify` check artifact SHA-256 digests, `verify_export`,
+  database structural integrity, every stored revision payload against its
+  digest, and recomputed `record_fingerprint` and `evidence_fingerprint` values
+  against the live store.
+- **Retired generations.** Pass `--prune-retired` to delete retired generation
+  directories under `library-all/generations/` after the new snapshot publishes
+  successfully. A generation counts as retired only once publication has
+  replaced it; publication records it in `library-all/retired-generations.json`.
+  Staged or failed candidates and builds still running are never removed, nor
+  are generations retired before that ledger existed.
 
 ## Browse as a wiki
 
@@ -368,7 +428,7 @@ Consumers of the old layout, and what happens to each:
 | `agent-entry.md` | Rewritten per profile (it no longer links `vault/Home.md` when there is no vault). Legacy text unchanged. |
 | Small wiki notes, one per reviewed idea or explicitly attributed agent draft (`zettels --format obsidian-md --out DIR`) | Works from the library alone, in any layout; carries exact source tuples and an ownership manifest, retains displaced file inodes in bounded private recovery slots outside the indexed notes, and never believes a typed owner claim: `human` is derived only when the idea text is made of quotes that the authorship rules classify as the owner's (rules-derived, not owner-reviewed; a live pass over the whole library per export). See [attributed knowledge](attributed-knowledge.md#one-small-note-per-idea-for-a-wiki---format-obsidian-md). |
 | Reviewed Zettel export (`export --zettels`) | Legacy layout only; refused with any profile, because the pages cite `vault/records/UID.md#message-N`. |
-| My Knowledge Base federation provider (`legacy/my-knowledge-base/src/federation/cce-library-provider.ts`) | It indexes the legacy `vault/records/UID.md` and `vault/blocks/DIGEST.md` notes as documents (shared passages are documents of their own), a real dependency on the layout the profiles drop, so it accepts only a v1 manifest and index. A generation built with any profile, the default included, is refused with a message naming `--vault-profile`; earlier generations still scan. |
+| My Knowledge Base federation provider (`legacy/my-knowledge-base/src/federation/cce-library-provider.ts`) | It indexes the legacy `vault/records/UID.md` and `vault/blocks/DIGEST.md` notes as documents (shared passages are documents of their own), a real dependency on the layout the profiles drop, so it accepts only a v1 manifest and index. A generation built with any profile, the default included, is refused with a message naming `--vault-profile`; earlier generations still scan. Set `CCE_LIBRARY_PYTHON` if the updated CCE package is installed under a Python interpreter other than `python3`. |
 | `cce library search` hit `path`, MCP field `pa` | Unchanged hint (see above); use `read` by UID or the index. |
 | `archive_read_library`, `archive_commands.library_source_folder`, `library_resume` | Unaffected: they read only `current.json`, `library.sqlite` and the build report, never the vault. |
 

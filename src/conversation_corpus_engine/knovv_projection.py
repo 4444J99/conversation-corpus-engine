@@ -933,6 +933,7 @@ def main() -> None:
     args = parser.parse_args()
     from .archive_sealed_credentials import unlock_identity  # noqa: PLC0415
     from .library_commands import open_library  # noqa: PLC0415
+    from .library_lease import RefreshInProgress  # noqa: PLC0415
 
     for path in (args.owner_key, args.passphrase_file):
         safe_path(path)
@@ -940,7 +941,10 @@ def main() -> None:
             parser.error("credential-permissions")
     owner = unlock_identity(args.owner_key.read_bytes(), args.passphrase_file.read_bytes())
     recipients = [json.loads(p.read_bytes()) for p in args.recipient] or [owner.recipient()]
-    _, library = open_library(args.store_root)
+    try:
+        _, library = open_library(args.store_root)
+    except RefreshInProgress as error:
+        parser.error(str(error))
     try:
         print(
             json.dumps(

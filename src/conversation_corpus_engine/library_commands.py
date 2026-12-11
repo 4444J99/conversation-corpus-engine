@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from contextlib import ExitStack
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -22,12 +23,15 @@ from .library_build import (
     DEFAULT_VAULT_PROFILE,
     build_library,
     current_generation,
+    load_published_manifest,
     publish_library,
+    refresh_library,
     verify_candidate,
 )
 from .library_cards import export_cards, is_card_folder, verify_cards
 from .library_export import EXPORT_PROFILES, LEGACY_PROFILE, export_library, verify_export
 from .library_inventory import DEFAULT_MAX_SECONDS, InventorySources, build_inventory
+from .library_lease import DIRECTORY, read_generation_lease, read_lease
 from .library_messages import read_message, search_messages
 from .library_passages import PASSAGE_LIMIT
 from .library_paths import _no_symlinks
@@ -91,16 +95,21 @@ def _require_available_store(store_root: Path) -> None:
 def open_library(store_root: Path) -> tuple[Path, Library]:
     _require_available_store(store_root)
     try:
-        generation = current_generation(store_root)
+        with ExitStack() as lease:
+            try:
+                lease.enter_context(read_lease(store_root / DIRECTORY))
+            except FileNotFoundError as error:
+                _require_available_store(store_root)
+                raise ValueError("no library generation has been published") from error
+            generation = current_generation(store_root)
+            if generation is None:
+                _require_available_store(store_root)
+                raise ValueError("no library generation has been published")
+            return generation, Library.open_leased(generation / "library.sqlite", lease)
     except OSError as error:
         raise ValueError(
             f"library store unavailable: {store_root}; check the path, permissions and drive mount"
         ) from error
-    if generation is None:
-        # The mount may have disappeared after the first probe, during pointer lookup.
-        _require_available_store(store_root)
-        raise ValueError("no library generation has been published")
-    return generation, Library(generation / "library.sqlite")
 
 
 MAX_RANGE_MESSAGES = 200
@@ -692,6 +701,36 @@ def add_library_parser(subparsers: Any) -> Any:
         default=DEFAULT_VAULT_PROFILE,
         help="Reading vault written into the generation: none (default, no vault), cards "
         "(one capped card per record) or full (whole records in capped linked parts)",
+    )
+    refresh = sub.add_parser(
+        "refresh",
+        help="Refresh the published library in place without staging a second corpus copy",
+        description=(
+            "Update the published generation's database in place (WAL mode) from an explicit "
+            "source manifest or the generation's recorded sources.json, append accepted revisions, "
+            "incrementally reindex changed records, regenerate owned exports when evidence or "
+            "profile changed, verify the database and exports, and publish a new snapshot pointer."
+        ),
+    )
+    common(refresh)
+    refresh.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Source manifest JSON (defaults to the current published generation's sources.json)",
+    )
+    refresh.add_argument(
+        "--vault-profile",
+        choices=VAULT_PROFILES,
+        default=None,
+        help="Optional reading vault profile override: none, cards, or full "
+        "(defaults to keeping the current generation's vault profile)",
+    )
+    refresh.add_argument(
+        "--prune-retired",
+        action="store_true",
+        help="Remove older retired generation directories after successful publication so only "
+        "one corpus copy remains on disk",
     )
     coverage = sub.add_parser(
         "reconcile-codex-prompts",
@@ -1295,31 +1334,32 @@ def _verify_cards_command(args: argparse.Namespace) -> int:
 
 
 def _verify_export_command(args: argparse.Namespace) -> int:
-    if is_card_folder(args.directory):
-        return _verify_cards_command(args)
-    reviewed = None
-    if args.zettels is not None:
-        entries = _load_zettel_envelope(args.zettels).get("zettels")
-        if not isinstance(entries, list):
-            raise ValueError("zettels must be a list")
-        reviewed = sum(
-            isinstance(entry, dict)
-            and isinstance(entry.get("review"), dict)
-            and entry["review"].get("status") == "reviewed"
-            for entry in entries
-        )
-    problems = verify_export(args.directory, expected_zettels=reviewed)
-    pages = args.directory / "vault" / "zettels"
-    report = {
-        "directory": str(args.directory),
-        "exported": len(list(pages.glob("*.md"))) if pages.is_dir() else 0,
-        "reviewed": reviewed,
-        "unresolved_anchors": sum(p.startswith("unresolved source anchor") for p in problems),
-        "valid": not problems,
-        "problems": problems,
-    }
-    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
-    return 1 if problems else 0
+    with read_generation_lease(args.directory):
+        if is_card_folder(args.directory):
+            return _verify_cards_command(args)
+        reviewed = None
+        if args.zettels is not None:
+            entries = _load_zettel_envelope(args.zettels).get("zettels")
+            if not isinstance(entries, list):
+                raise ValueError("zettels must be a list")
+            reviewed = sum(
+                isinstance(entry, dict)
+                and isinstance(entry.get("review"), dict)
+                and entry["review"].get("status") == "reviewed"
+                for entry in entries
+            )
+        problems = verify_export(args.directory, expected_zettels=reviewed)
+        pages = args.directory / "vault" / "zettels"
+        report = {
+            "directory": str(args.directory),
+            "exported": len(list(pages.glob("*.md"))) if pages.is_dir() else 0,
+            "reviewed": reviewed,
+            "unresolved_anchors": sum(p.startswith("unresolved source anchor") for p in problems),
+            "valid": not problems,
+            "problems": problems,
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 1 if problems else 0
 
 
 def _browser_links_command(args: argparse.Namespace) -> int:
@@ -1477,6 +1517,24 @@ def handle_library(args: argparse.Namespace) -> int:
                 result["publication"] = publish_library(
                     Path(report["generation"]), project_root=args.project_root, store_root=store
                 )
+        elif args.action == "refresh":
+            _require_available_store(store)
+            manifest = (
+                json.loads(args.manifest.read_text(encoding="utf-8"))
+                if args.manifest is not None
+                else load_published_manifest(store)
+            )
+            result = refresh_library(
+                manifest,
+                project_root=args.project_root,
+                store_root=store,
+                progress=_progress,
+                vault_profile=args.vault_profile,
+                prune_retired=args.prune_retired,
+                implicit_manifest=args.manifest is None,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 1 if result.get("prune_errors") else 0
         elif args.action == "publish":
             result = publish_library(
                 args.generation, project_root=args.project_root, store_root=store
@@ -1646,7 +1704,7 @@ def handle_library(args: argparse.Namespace) -> int:
                         "snapshots": snapshots[args.offset : args.offset + args.limit],
                     }
                 elif args.action == "verify":
-                    verify_candidate(generation)
+                    verify_candidate(generation, reader=library)
                     problems = library.verify()
                     result = {
                         "generation": str(generation),

@@ -201,6 +201,7 @@ def test_malformed_attachment_container_is_rejected(attachments):
 
 def test_inaccessible_pointer_reports_unavailable_store(tmp_path, monkeypatch):
     pointer = tmp_path / "library-all" / "current.json"
+    pointer.parent.mkdir()
     real_read = Path.read_text
 
     def deny(path, *args, **kwargs):
@@ -215,9 +216,10 @@ def test_inaccessible_pointer_reports_unavailable_store(tmp_path, monkeypatch):
 
 def test_store_disappearing_during_pointer_lookup_is_not_unpublished(tmp_path, monkeypatch):
     store = tmp_path / "mount"
-    store.mkdir()
+    (store / "library-all").mkdir(parents=True)
 
     def disappear(root):
+        (root / "library-all").rmdir()
         root.rmdir()
 
     monkeypatch.setattr(library_commands, "current_generation", disappear)

@@ -441,9 +441,12 @@ class SourceTracker:
         self.origin = origin
         self.path_origins = {path.resolve(): value for path, value in (path_origins or {}).items()}
         self._hashes: dict[Path, str] = {}
-        self._hash_cache = hash_cache if hash_cache is not None else {}
+        self._hash_cache: dict[Any, str] = hash_cache if hash_cache is not None else {}
         self._inputs: dict[Path, dict[str, Any]] = {}
         self.metadata: dict[str, Any] = {}
+        # A reader that can only describe its source consistently while reading it (the library
+        # bridge, under its read lease) leaves that account here for the ingest to record.
+        self.channels: dict[str, list[str]] | None = None
         self.files_read: list[str] = []
         self.counters: Counter[str] = Counter()
 
@@ -502,19 +505,39 @@ class SourceTracker:
             }
 
     def provenance(
-        self, path: Path, *, member: str = "", origin: str | None = None
+        self,
+        path: Path,
+        *,
+        member: str = "",
+        origin: str | None = None,
+        pinned_bytes: bytes | None = None,
+        snapshot: str | None = None,
     ) -> dict[str, Any]:
+        """Bind a read input. ``snapshot`` names the published state of a file that is
+        rewritten in place (a refreshed library database): the shared hash cache is reused only
+        within that snapshot, and an empty name bypasses the cache."""
         resolved = path.resolve()
         rel = self.relative(path)
         if rel not in self.files_read:
             self.files_read.append(rel)
         if resolved not in self._inputs:
-            digest = sha256_file(path, self._hash_cache)
+            if pinned_bytes is not None:
+                digest = hashlib.sha256(pinned_bytes).hexdigest()
+            elif snapshot is None:
+                digest = sha256_file(path, self._hash_cache)
+            elif snapshot and (key := (resolved, snapshot)) in self._hash_cache:
+                digest = self._hash_cache[key]
+            else:
+                digest = sha256_file(path)
+                if snapshot:
+                    self._hash_cache[(resolved, snapshot)] = digest
             self._hashes[resolved] = digest
             self._inputs[resolved] = {
                 "source_file": rel,
                 "sha256": digest,
-                "size_bytes": resolved.stat().st_size,
+                "size_bytes": resolved.stat().st_size
+                if pinned_bytes is None
+                else len(pinned_bytes),
                 "origin": origin or self.path_origins.get(resolved, self.origin),
             }
         source = self._inputs[resolved]

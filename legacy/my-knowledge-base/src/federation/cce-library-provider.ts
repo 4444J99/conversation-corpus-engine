@@ -9,6 +9,7 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from '
 import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { AppError } from '../logger.js';
+import { acquireLibraryReadLease } from './cce-library-lease.js';
 import type { FederatedSourceRecord, LocalFilesystemDocument } from './types.js';
 
 export const CCE_LIBRARY_FORMAT = 'cce.library-index.v1';
@@ -207,7 +208,17 @@ export class CceLibraryProvider {
     const root = resolve(source.rootPath);
     reader.check();
     rejectSymlinks(root);
-    const pointerPath = join(root, 'library-all', 'current.json');
+    const leaseRoot = join(root, 'library-all');
+    const close = acquireLibraryReadLease(leaseRoot);
+    try {
+      return this.scanLeased(root, leaseRoot, limits, reader);
+    } finally {
+      close();
+    }
+  }
+
+  private scanLeased(root: string, leaseRoot: string, limits: Limits, reader: BoundedReader): CceLibraryScan {
+    const pointerPath = join(leaseRoot, 'current.json');
     const pointerBytes = reader.bytes(pointerPath, limits.maxMetadataBytes);
     const pointer = object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(pointerBytes)), 'pointer');
     if (pointer.schema !== 'cce.library-current.v1' || typeof pointer.generation !== 'string' ||
@@ -281,30 +292,44 @@ export class CceLibraryProvider {
         },
       };
     };
-    const documents = (function* (): Generator<LocalFilesystemDocument> {
-      for (const row of rows) {
-        reader.check();
-        yield makeDocument(row.path as string, row.uid as string, row.title as string, {
-          cceUid: row.uid, cceVersion: row.version, cceDigest: row.digest,
-          cceContentDigest: row.content_digest, cceProvider: row.provider,
-          cceKind: row.kind, cceWing: row.wing, cceLane: row.lane,
-          cceBodyStatus: row.body_status, cceMessageCount: row.message_count,
-          cceSourceRef: row.source_ref,
-        }, (row.updated || row.created || '') as string);
+    const verifyPointer = () => {
+      if (!reader.bytes(pointerPath, limits.maxMetadataBytes).equals(pointerBytes)) {
+        invalid('CCE current generation changed during scan');
       }
-      for (const path of blockPaths) {
-        reader.check();
-        const digest = BLOCK_PATH.exec(path)![1];
-        yield makeDocument(path, `block:${digest}`, `Shared passage ${digest.slice(0, 12)}`, {
-          cceKind: 'block', cceBlockDigest: digest,
-        }, '');
+    };
+    const documents = (function* (): Generator<LocalFilesystemDocument> {
+      const close = acquireLibraryReadLease(leaseRoot);
+      try {
+        verifyPointer();
+        for (const row of rows) {
+          reader.check();
+          yield makeDocument(row.path as string, row.uid as string, row.title as string, {
+            cceUid: row.uid, cceVersion: row.version, cceDigest: row.digest,
+            cceContentDigest: row.content_digest, cceProvider: row.provider,
+            cceKind: row.kind, cceWing: row.wing, cceLane: row.lane,
+            cceBodyStatus: row.body_status, cceMessageCount: row.message_count,
+            cceSourceRef: row.source_ref,
+          }, (row.updated || row.created || '') as string);
+        }
+        for (const path of blockPaths) {
+          reader.check();
+          const digest = BLOCK_PATH.exec(path)![1];
+          yield makeDocument(path, `block:${digest}`, `Shared passage ${digest.slice(0, 12)}`, {
+            cceKind: 'block', cceBlockDigest: digest,
+          }, '');
+        }
+      } finally {
+        close();
       }
     })();
     return {
       documents, count: rows.length + blockPaths.length, metadata,
       verifyUnchanged: () => {
-        if (!reader.bytes(pointerPath, limits.maxMetadataBytes).equals(pointerBytes)) {
-          invalid('CCE current generation changed during scan');
+        const close = acquireLibraryReadLease(leaseRoot);
+        try {
+          verifyPointer();
+        } finally {
+          close();
         }
       },
     };

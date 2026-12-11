@@ -360,7 +360,12 @@ class LibraryHandler(BaseHTTPRequestHandler):
     # -- pages -----------------------------------------------------------------------------
 
     def _home(self, library: Library, generation: Path) -> None:
-        key = str(generation)
+        report_path = generation / "report.json"
+        try:
+            stat = report_path.stat()
+            key = f"{generation}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
+        except OSError:
+            key = str(generation)
         summary = self.server.summaries.get(key)
         if summary is None:
             summary = library_summary(library)

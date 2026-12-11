@@ -171,13 +171,17 @@ def main(argv=None) -> None:
         result = {"enrollment": str(args.output), "device": grant["id"]}
     elif args.action == "export":
         from .library_commands import open_library  # noqa: PLC0415
+        from .library_lease import RefreshInProgress  # noqa: PLC0415
 
         owner = load_identity(
             args.owner_key,
             passphrase=_private(args.owner_passphrase_file),  # allow-secret: runtime-only
         )  # allow-secret: runtime-only
         recipients = [json.loads(_private(path)) for path in args.recipient]
-        _, library = open_library(args.store_root)
+        try:
+            _, library = open_library(args.store_root)
+        except RefreshInProgress as error:
+            parser.error(str(error))
         try:
             result = export_bundle(
                 library,
