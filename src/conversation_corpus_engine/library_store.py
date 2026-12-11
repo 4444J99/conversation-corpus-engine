@@ -410,6 +410,17 @@ def _body_digest(payload: dict[str, Any]) -> str:
     )
 
 
+def _search_body(payload: dict[str, Any]) -> str:
+    """The text ``record_fts`` holds for one stored payload."""
+    body = "\n\n".join(dict.fromkeys(message["text"] for message in payload["messages"]))
+    alternates = payload.get("extra", {}).get("alternate_messages", [])
+    if isinstance(alternates, list):
+        body += "\n\n" + "\n\n".join(
+            str(m.get("text", "")) for m in alternates if isinstance(m, dict)
+        )
+    return body
+
+
 def _has_finding(findings: Any) -> bool:
     """True when a record's coverage findings hold at least one non-empty entry.
 
@@ -753,15 +764,9 @@ class Library:
                 self.connection.execute("DELETE FROM record_fts WHERE rowid=?", (record_rowid,))
             # One FTS row per identity makes pagination independent of conversation length.
             # All channels remain searchable; excerpts and raw reads are explicitly bounded.
-            body = "\n\n".join(dict.fromkeys(message.text for message in conversation.messages))
-            alternates = extra.get("alternate_messages", [])
-            if isinstance(alternates, list):
-                body += "\n\n" + "\n\n".join(
-                    str(m.get("text", "")) for m in alternates if isinstance(m, dict)
-                )
             self.connection.execute(
                 "INSERT INTO record_fts(rowid,uid,title,body) VALUES (?,?,?,?)",
-                (record_rowid, uid, conversation.title, body),
+                (record_rowid, uid, conversation.title, _search_body(payload)),
             )
             self.connection.execute("DELETE FROM occurrences WHERE uid=?", (uid,))
             self.connection.execute("DELETE FROM relations WHERE src=? AND kind='parent'", (uid,))
@@ -1588,6 +1593,7 @@ class Library:
                 )
             )
         if full:
+            problems.extend(self._verify_search_text(check_callback))
             for row in self.connection.execute(
                 "SELECT uid,current_digest FROM records WHERE provider=?", (WEB_CAPTURE_PROVIDER,)
             ):
@@ -1604,6 +1610,23 @@ class Library:
                         "web capture search provenance is missing or invalid: " + row["uid"]
                     )
             problems.extend(self.verify_objects(check_callback=check_callback))
+        return problems
+
+    def _verify_search_text(self, check_callback: Any) -> list[str]:
+        """Bind each search row's title and body to its record's current revision."""
+        problems = []
+        for row in self.connection.execute(
+            "SELECT r.uid,f.title,f.body FROM records r JOIN record_fts f ON f.rowid=r.rowid"
+        ):
+            if check_callback:
+                check_callback()
+            try:
+                payload = self.record(row["uid"])
+                valid = (row["title"], row["body"]) == (payload["title"], _search_body(payload))
+            except (KeyError, TypeError, ValueError, zlib.error):
+                valid = False
+            if not valid:
+                problems.append("search text differs from its record: " + row["uid"])
         return problems
 
     def verify_objects(self, *, check_callback: Any = None) -> list[str]:

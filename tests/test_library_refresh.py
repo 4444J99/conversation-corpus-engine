@@ -997,6 +997,37 @@ def test_verify_candidate_checks_refreshed_revision_payloads(tmp_path: Path) -> 
         verify_candidate(generation)
 
 
+@pytest.mark.parametrize("column", ["title", "body"])
+def test_verify_candidate_checks_refreshed_search_text(tmp_path: Path, column: str) -> None:
+    project, store, _, documents, manifest, generation = _publish_initial(tmp_path)
+    (documents / "note.md").write_text("# Note\n\n" + _prose("search-check"), encoding="utf-8")
+    refresh_library(manifest, project_root=project, store_root=store)
+    assert verify_candidate(generation)["snapshot"] == 2
+    connection = sqlite3.connect(generation / "library.sqlite")
+    try:
+        connection.execute(f"UPDATE record_fts SET {column}='fabricated'")
+        connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()
+    with pytest.raises(ValueError, match="search text differs from its record"):
+        verify_candidate(generation, full=True)
+    # The next refresh must not carry the altered row forward.
+    with pytest.raises(ValueError, match="search text differs from its record"):
+        refresh_library(manifest, project_root=project, store_root=store)
+
+
+def test_export_ledger_ignores_and_removes_a_torn_tail(tmp_path: Path) -> None:
+    ledger = tmp_path / "owned"
+    ledger.write_text("base.json\ncard/", encoding="utf-8")
+    owned = library_build._read_export_owned(ledger)
+    assert owned == {"base.json"}
+    library_build._write_export_owned(ledger, owned)
+    with library_build._export_owned_ledger(ledger) as record:
+        record("card/alpha.json")
+    assert library_build._read_export_owned(ledger) == {"base.json", "card/alpha.json"}
+
+
 def test_refresh_refuses_inconsistent_passages_before_writing_its_journal(
     tmp_path: Path,
 ) -> None:

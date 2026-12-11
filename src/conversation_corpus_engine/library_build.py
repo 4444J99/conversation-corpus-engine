@@ -1294,6 +1294,8 @@ def refresh_library(
                         # A retry deletes only what the base inventory or the interrupted export
                         # recorded; anything added since is refused and named, never removed.
                         owned = _read_export_owned(owned_path)
+                        # Drops a torn tail so the next append starts on its own line.
+                        _write_export_owned(owned_path, owned)
                     else:
                         owned = set(base_report.get("artifacts", {}))
                         _write_export_owned(owned_path, owned)
@@ -1477,7 +1479,10 @@ def _read_export_owned(path: Path) -> set[str]:
             "the interrupted refresh has no record of the export files it owns; check the "
             "generation by hand before refreshing again"
         )
-    return {line for line in path.read_text(encoding="utf-8").splitlines() if line}
+    # A record is complete only with its newline. A torn tail names no file: the path is
+    # recorded in full before that file is created.
+    complete = path.read_text(encoding="utf-8").split("\n")[:-1]
+    return {line for line in complete if line}
 
 
 @contextlib.contextmanager
