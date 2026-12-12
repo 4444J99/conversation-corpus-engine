@@ -91,6 +91,32 @@ def test_export_cards_refuses_to_write_in_the_library_store(tmp_path: Path, wher
     assert not (out / CARDS_MARKER).exists()
 
 
+@pytest.mark.parametrize(
+    "where", ["store", "inside-store", "ancestor-of-store", "generation-without-store"]
+)
+def test_export_cards_refuses_another_spelling_of_the_library_store(
+    tmp_path: Path, where: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    base = tmp_path / "base"
+    store = base / "store"
+    generation = store / "library-all" / "generations" / "generation-x"
+    generation.mkdir(parents=True)
+    if not (tmp_path / "BASE").exists():
+        pytest.skip("needs a case-insensitive volume")
+    out = {
+        "store": base / "STORE",
+        "inside-store": base / "STORE" / "cards",
+        "ancestor-of-store": tmp_path / "BASE",
+        "generation-without-store": base / "store" / "LIBRARY-ALL" / "Generations" / "generation-x",
+    }[where]
+    options = {} if where == "generation-without-store" else {"store_root": store}
+    with synthetic_library(work, 3) as source, pytest.raises(ValueError, match="library store"):
+        cards_export(source.path, out, **options)
+    assert not (out / CARDS_MARKER).exists()
+
+
 def test_export_cards_refuses_a_generation_even_without_a_store_argument(tmp_path: Path) -> None:
     out = tmp_path / "library-all" / "generations" / "generation-x" / "cards"
     with (
