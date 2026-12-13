@@ -28,6 +28,7 @@ from .archive_database import WORD_RE, fts_terms
 from .archive_model import Conversation, stable_uid
 from .credential_redaction import mask_conversation as mask_credentials_in
 from .library_blocks import split_blocks
+from .library_native import OPENCODE_V2_PARTS_READER
 from .library_passages import PASSAGE_LIMIT, PASSAGE_SCHEMA_SQL, index_passages, verify_passages
 from .web_capture import PROVIDER as WEB_CAPTURE_PROVIDER
 from .web_capture import capture_summary
@@ -39,6 +40,7 @@ MAX_PAGE = 200
 # Document records state their reason in ``body_reason`` only; other providers may instead
 # record coverage findings, so findings never explain a document.
 DOCUMENT_PROVIDER = "documents"
+LEGACY_INLINE_OPENCODE_READER = "library-native@1.1.2"
 
 # Search planning. ``auto`` runs an unquoted multi-word query as an adjacent phrase, then as the
 # AND of its words, then as the OR of its words, and stops at the first plan that matches.
@@ -400,14 +402,46 @@ def _next_version(previous: str | None, change: str) -> str:
     return f"{major}.{minor}.{patch + 1}"
 
 
+def _message_bodies(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    for message in payload["messages"]:
+        yield {key: message.get(key) for key in ("role", "channel", "text", "attachments")}
+
+
 def _body_digest(payload: dict[str, Any]) -> str:
     return digest_json(
         [
-            {key: message.get(key) for key in ("role", "channel", "text", "attachments")}
-            for message in payload["messages"]
+            *_message_bodies(payload),
+            {"alternate_messages": payload.get("extra", {}).get("alternate_messages", [])},
         ]
-        + [{"alternate_messages": payload.get("extra", {}).get("alternate_messages", [])}]
     )
+
+
+def _extends_legacy_opencode_body(previous: dict[str, Any], payload: dict[str, Any]) -> bool:
+    provenance = previous.get("provenance", {})
+    if (
+        provenance.get("reader") != LEGACY_INLINE_OPENCODE_READER
+        or provenance.get("hash_scope") != "selected-native-records"
+        or previous["extra"].get("alternate_messages", [])
+        != payload["extra"].get("alternate_messages", [])
+    ):
+        return False
+    # The legacy inline reader emitted whitespace-only blocks. Attachments
+    # still count as evidence even when the surrounding text is blank.
+    before = [
+        message
+        for message in _message_bodies(previous)
+        if (message["text"] or "").strip() or message["attachments"]
+    ]
+    after = list(_message_bodies(payload))
+    before_replies, after_replies = (
+        sum(m["role"] == "assistant" and m["channel"] == "reply" for m in messages)
+        for messages in (before, after)
+    )
+    if after_replies <= before_replies:
+        return False
+    # Keep every previously published passage, with its order and multiplicity.
+    remaining = iter(after)
+    return all(any(candidate == message for candidate in remaining) for message in before)
 
 
 def _search_body(payload: dict[str, Any]) -> str:
@@ -672,6 +706,16 @@ class Library:
         ).fetchone()
         quality = {"metadata_only": 0, "partial": 1, "full": 2}
         downgrade = previous is not None and quality[body_status] < quality[previous["body_status"]]
+        if (
+            downgrade
+            and not observation_only
+            and conversation.provider == "opencode"
+            and body_status == "partial"
+            and payload["provenance"].get("reader") == OPENCODE_V2_PARTS_READER
+        ):
+            # The legacy inline reader called some incomplete bodies full. An
+            # additive repair can surface new replies alongside an honest gap.
+            downgrade = not _extends_legacy_opencode_body(self.record(uid), payload)
         if previous is not None and (observation_only or downgrade or (reconcile and observed)):
             disposition = (
                 "historical_snapshot"

@@ -22,12 +22,14 @@ import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Sequence
 from datetime import datetime
+from itertools import chain, groupby
 from pathlib import Path
 from typing import Any
 
 from .archive_model import Conversation, Message, to_iso
 
 READER = "library-native@1.1.2"
+OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 PROVIDERS = {
     "codex": "codex",
     "claude": "claudecode",
@@ -112,6 +114,7 @@ class _Body:
         self.versions: dict[str, str] = {}
         self.read_paths: set[str] = set()
         self.parent: str | None = None
+        self.opencode_v2_bodies: dict[tuple[str, str], dict[str, Message]] = defaultdict(dict)
 
     def finding(self, code: str, path: Path, detail: str = "") -> None:
         entry = f"{code}:{path}" + (f":{detail}" if detail else "")
@@ -125,14 +128,27 @@ class _Body:
                 observation.setdefault("native_identity", evidence)
 
     def add(
-        self, event: dict[str, Any], content: Any, role: str, locator: str, *, kind: str = ""
+        self,
+        event: dict[str, Any],
+        content: Any,
+        role: str,
+        locator: str,
+        *,
+        kind: str = "",
+        ignore_blank: bool = False,
+        covered_channels: frozenset[str] = frozenset(),
     ) -> list[Message]:
         observed: list[Message] = []
         # Only an explicit native ID can prove replay across distinct sources.
         # A line/key suffix alone conflates unrelated anonymous occurrences.
         native_event = str(event.get("id") or event.get("uuid") or event.get("call_id") or locator)
         timestamp = to_iso(event.get("timestamp") or event.get("ts") or event.get("time_created"))
-        for index, (resolved_role, channel, text, extra) in enumerate(_blocks(content, role)):
+        blocks = _blocks(content, role)
+        if ignore_blank:
+            blocks = (block for block in blocks if block[2].strip())
+        for index, (resolved_role, channel, text, extra) in enumerate(blocks):
+            if channel in covered_channels:
+                continue
             identity = f"{kind}:{native_event}:{index}"
             signature = _digest([resolved_role, channel, text])
             location = {"source_locator": locator, "native_event_id": native_event}
@@ -712,6 +728,129 @@ def _protobuf_strings(data: bytes, path: str = "", depth: int = 0) -> Iterator[t
             yield path, text
 
 
+def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> None:
+    for message_id, parts in groupby(rows, key=lambda row: row["id"]):
+        header = next(parts)
+        event = {"id": message_id, "timestamp": header["time_created"]}
+        locator = f"{path}#session_message/{message_id}"
+        role = _role(header["type"])
+        try:
+            data = json.loads(header["data"])
+        except (ValueError, TypeError):
+            data = None
+        if not isinstance(data, dict):
+            body.finding("invalid_opencode_message", path, message_id)
+            data = {}
+        split_channels: set[str] = set()
+        for part in chain((header,), parts):
+            ordinal = part.get("part_ordinal")
+            if ordinal is None:
+                continue
+            part_ref = f"{message_id}/{ordinal}"
+            try:
+                payload = json.loads(part["part_data"])
+            except (ValueError, TypeError):
+                payload = None
+            if not isinstance(payload, dict):
+                body.finding("invalid_opencode_part", path, part_ref)
+                continue
+            payload["type"] = part["part_type"]
+            observed = body.add(
+                {**event, "id": part_ref},
+                payload,
+                role,
+                f"{path}#session_part/{part_ref}",
+                kind="v2-part",
+                ignore_blank=True,
+            )
+            if observed:
+                body.opencode_v2_bodies[(message_id, "split")].update((m.id, m) for m in observed)
+                split_channels.update(message.channel for message in observed)
+
+        # A readable tool or reasoning part can coexist with an inline reply.
+        # Use the split layout for the channels it actually carries.
+        observed = body.add(
+            event,
+            data.get("content"),
+            role,
+            locator,
+            kind="v2",
+            ignore_blank=True,
+            covered_channels=frozenset(split_channels),
+        )
+        summary = body.add(
+            event,
+            data.get("text"),
+            role,
+            locator,
+            kind="v2",
+            ignore_blank=True,
+            covered_channels=frozenset(split_channels | {message.channel for message in observed}),
+        )
+        inline = observed + summary
+        if inline:
+            body.opencode_v2_bodies[(message_id, "inline")].update((m.id, m) for m in inline)
+        # Some v2 rows are lifecycle events (e.g. idle), with no conversation body.
+        if not (split_channels or inline) and role in {"user", "assistant", "tool"}:
+            body.finding("opencode_message_body_missing", path, message_id)
+        if data.get("error"):
+            body.add(
+                event,
+                json.dumps(data["error"], sort_keys=True),
+                "system",
+                f"{locator}/error",
+                kind="error",
+            )
+
+
+def _fold_opencode_v2_mirrors(body: _Body) -> None:
+    positions = {message.id: i for i, message in enumerate(body.messages)}
+    duplicates = set()
+    replacements: dict[str, list[Message]] = {}
+    for (message_id, layout), split in body.opencode_v2_bodies.items():
+        if layout != "split":
+            continue
+        inline = body.opencode_v2_bodies.get((message_id, "inline"))
+        if not inline:
+            continue
+        # Match the inline body in order while skipping split-only blocks.
+        # A different inline sequence is evidence, even if some text agrees.
+        remaining = iter(split.values())
+        mirrors = []
+        for message in inline.values():
+            part = next(
+                (
+                    candidate
+                    for candidate in remaining
+                    if (candidate.role, candidate.channel, candidate.text)
+                    == (message.role, message.channel, message.text)
+                ),
+                None,
+            )
+            if part is None:
+                break
+            mirrors.append((part, message))
+        if len(mirrors) != len(inline):
+            continue
+        for part, mirror in mirrors:
+            locations = part.meta["source_locations"]
+            locations.extend(loc for loc in mirror.meta["source_locations"] if loc not in locations)
+        # Keep the native split sequence at the logical message's first
+        # occurrence, including when later turns existed only in the inline copy.
+        anchor = min(chain(split, inline), key=positions.__getitem__)
+        replacements[anchor] = list(split.values())
+        duplicates.update(split)
+        duplicates.update(inline)
+    if replacements:
+        ordered = []
+        for message in body.messages:
+            if message.id in replacements:
+                ordered.extend(replacements[message.id])
+            elif message.id not in duplicates:
+                ordered.append(message)
+        body.messages = ordered
+
+
 def _database(path: Path, family: str, body: _Body, observation: dict[str, Any]) -> None:
     connection = _connect(path)
     selected_digest = hashlib.sha256()
@@ -810,28 +949,33 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
                             f"{path}#part/{row['part_id']}",
                             kind="legacy",
                         )
-            if "session_message" in tables:
-                for row in rows(
-                    "SELECT id,type,seq,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,id",
-                    (body.native_id,),
-                ):
-                    data = json.loads(row["data"])
-                    content = data.get("content", data.get("text", ""))
-                    body.add(
-                        {"id": row["id"], "timestamp": row["time_created"]},
-                        content,
-                        _role(row["type"]),
-                        f"{path}#session_message/{row['id']}",
-                        kind="v2",
-                    )
-                    if data.get("error"):
-                        body.add(
-                            {"id": row["id"], "timestamp": row["time_created"]},
-                            json.dumps(data["error"], sort_keys=True),
-                            "system",
-                            f"{path}#session_message/{row['id']}/error",
-                            kind="error",
-                        )
+            if {"session_message", "session_part"} <= tables:
+                observation["reader"] = OPENCODE_V2_PARTS_READER
+                _opencode_v2(
+                    rows(
+                        """
+                        SELECT m.id,m.type,m.seq,m.time_created,m.data,
+                               p.ordinal AS part_ordinal,p.type AS part_type,p.data AS part_data
+                        FROM session_message m
+                        LEFT JOIN session_part p
+                          ON p.session_id=m.session_id AND p.message_id=m.id
+                        WHERE m.session_id=?
+                        ORDER BY m.seq,m.id,p.ordinal
+                        """,
+                        (body.native_id,),
+                    ),
+                    path,
+                    body,
+                )
+            elif "session_message" in tables:
+                _opencode_v2(
+                    rows(
+                        "SELECT id,type,seq,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,id",
+                        (body.native_id,),
+                    ),
+                    path,
+                    body,
+                )
             if not ({"message", "session_message"} & tables):
                 body.finding("unsupported_database_schema", path)
         elif family == "antigravity":
@@ -1069,6 +1213,8 @@ def iter_estate(
                 declared = [(custody, "custody_path"), *declared]
             for source, key in declared:
                 _read_source(Path(source).expanduser(), family, body, str(key))
+            if body.opencode_v2_bodies:
+                _fold_opencode_v2_mirrors(body)
             if not declared:
                 body.finding("no_declared_source", Path(database))
             status = (
@@ -1081,7 +1227,11 @@ def iter_estate(
                 "source_file": primary.get("source_path", str(custody or database)),
                 "source_sha256": primary.get("sha256", ""),
                 "hash_scope": primary.get("hash_scope", "unmeasured"),
-                "reader": READER,
+                "reader": (
+                    OPENCODE_V2_PARTS_READER
+                    if any(o["reader"] == OPENCODE_V2_PARTS_READER for o in body.observations)
+                    else READER
+                ),
                 "inventory_database": str(database),
             }
             item = Conversation(
