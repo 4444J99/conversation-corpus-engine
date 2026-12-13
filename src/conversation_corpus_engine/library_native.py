@@ -136,6 +136,7 @@ class _Body:
         *,
         kind: str = "",
         ignore_blank: bool = False,
+        covered_channels: frozenset[str] = frozenset(),
     ) -> list[Message]:
         observed: list[Message] = []
         # Only an explicit native ID can prove replay across distinct sources.
@@ -146,6 +147,8 @@ class _Body:
         if ignore_blank:
             blocks = (block for block in blocks if block[2].strip())
         for index, (resolved_role, channel, text, extra) in enumerate(blocks):
+            if channel in covered_channels:
+                continue
             identity = f"{kind}:{native_event}:{index}"
             signature = _digest([resolved_role, channel, text])
             location = {"source_locator": locator, "native_event_id": native_event}
@@ -738,9 +741,7 @@ def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> Non
         if not isinstance(data, dict):
             body.finding("invalid_opencode_message", path, message_id)
             data = {}
-        recovered = False
-        # Split parts are the body when readable. A transition-era inline mirror
-        # must not replay the same message a second time.
+        split_channels: set[str] = set()
         for part in chain((header,), parts):
             ordinal = part.get("part_ordinal")
             if ordinal is None:
@@ -764,20 +765,33 @@ def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> Non
             )
             if observed:
                 body.opencode_v2_bodies[(message_id, "split")].update((m.id, m) for m in observed)
-                recovered = True
-        if not recovered:
-            observed = body.add(
-                event, data.get("content"), role, locator, kind="v2", ignore_blank=True
-            )
-            if not observed:
-                observed = body.add(
-                    event, data.get("text"), role, locator, kind="v2", ignore_blank=True
-                )
-            if observed:
-                body.opencode_v2_bodies[(message_id, "inline")].update((m.id, m) for m in observed)
-                recovered = True
+                split_channels.update(message.channel for message in observed)
+
+        # A readable tool or reasoning part can coexist with an inline reply.
+        # Use the split layout for the channels it actually carries.
+        observed = body.add(
+            event,
+            data.get("content"),
+            role,
+            locator,
+            kind="v2",
+            ignore_blank=True,
+            covered_channels=frozenset(split_channels),
+        )
+        summary = body.add(
+            event,
+            data.get("text"),
+            role,
+            locator,
+            kind="v2",
+            ignore_blank=True,
+            covered_channels=frozenset(split_channels | {message.channel for message in observed}),
+        )
+        inline = observed + summary
+        if inline:
+            body.opencode_v2_bodies[(message_id, "inline")].update((m.id, m) for m in inline)
         # Some v2 rows are lifecycle events (e.g. idle), with no conversation body.
-        if not recovered and role in {"user", "assistant", "tool"}:
+        if not (split_channels or inline) and role in {"user", "assistant", "tool"}:
             body.finding("opencode_message_body_missing", path, message_id)
         if data.get("error"):
             body.add(
@@ -792,6 +806,7 @@ def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> Non
 def _fold_opencode_v2_mirrors(body: _Body) -> None:
     positions = {message.id: i for i, message in enumerate(body.messages)}
     duplicates = set()
+    replacements: dict[str, list[Message]] = {}
     for (message_id, layout), split in body.opencode_v2_bodies.items():
         if layout != "split":
             continue
@@ -818,12 +833,22 @@ def _fold_opencode_v2_mirrors(body: _Body) -> None:
         if len(mirrors) != len(inline):
             continue
         for part, mirror in mirrors:
-            first, later = sorted((part, mirror), key=lambda message: positions[message.id])
-            locations = first.meta["source_locations"]
-            locations.extend(loc for loc in later.meta["source_locations"] if loc not in locations)
-            duplicates.add(later.id)
-    if duplicates:
-        body.messages = [message for message in body.messages if message.id not in duplicates]
+            locations = part.meta["source_locations"]
+            locations.extend(loc for loc in mirror.meta["source_locations"] if loc not in locations)
+        # Keep the native split sequence at the logical message's first
+        # occurrence, including when later turns existed only in the inline copy.
+        anchor = min(chain(split, inline), key=positions.__getitem__)
+        replacements[anchor] = list(split.values())
+        duplicates.update(split)
+        duplicates.update(inline)
+    if replacements:
+        ordered = []
+        for message in body.messages:
+            if message.id in replacements:
+                ordered.extend(replacements[message.id])
+            elif message.id not in duplicates:
+                ordered.append(message)
+        body.messages = ordered
 
 
 def _database(path: Path, family: str, body: _Body, observation: dict[str, Any]) -> None:

@@ -425,7 +425,14 @@ def _extends_legacy_opencode_body(previous: dict[str, Any], payload: dict[str, A
         != payload["extra"].get("alternate_messages", [])
     ):
         return False
-    before, after = list(_message_bodies(previous)), list(_message_bodies(payload))
+    # The legacy inline reader emitted whitespace-only blocks. Attachments
+    # still count as evidence even when the surrounding text is blank.
+    before = [
+        message
+        for message in _message_bodies(previous)
+        if (message["text"] or "").strip() or message["attachments"]
+    ]
+    after = list(_message_bodies(payload))
     before_replies, after_replies = (
         sum(m["role"] == "assistant" and m["channel"] == "reply" for m in messages)
         for messages in (before, after)
