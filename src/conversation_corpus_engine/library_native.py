@@ -22,6 +22,7 @@ import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Sequence
 from datetime import datetime
+from itertools import chain, groupby
 from pathlib import Path
 from typing import Any
 
@@ -712,6 +713,59 @@ def _protobuf_strings(data: bytes, path: str = "", depth: int = 0) -> Iterator[t
             yield path, text
 
 
+def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> None:
+    for message_id, parts in groupby(rows, key=lambda row: row["id"]):
+        header = next(parts)
+        event = {"id": message_id, "timestamp": header["time_created"]}
+        locator = f"{path}#session_message/{message_id}"
+        role = _role(header["type"])
+        try:
+            data = json.loads(header["data"])
+        except (ValueError, TypeError):
+            data = None
+        if not isinstance(data, dict):
+            body.finding("invalid_opencode_message", path, message_id)
+            data = {}
+        recovered = False
+        # Split parts are the body when readable. A transition-era inline mirror
+        # must not replay the same message a second time.
+        for part in chain((header,), parts):
+            ordinal = part.get("part_ordinal")
+            if ordinal is None:
+                continue
+            part_ref = f"{message_id}/{ordinal}"
+            try:
+                payload = json.loads(part["part_data"])
+            except (ValueError, TypeError):
+                payload = None
+            if not isinstance(payload, dict):
+                body.finding("invalid_opencode_part", path, part_ref)
+                continue
+            payload["type"] = part["part_type"]
+            observed = body.add(
+                {**event, "id": part_ref},
+                payload,
+                role,
+                f"{path}#session_part/{part_ref}",
+                kind="v2-part",
+            )
+            recovered |= bool(observed)
+        if not recovered:
+            content = data.get("content") or data.get("text", "")
+            recovered = bool(body.add(event, content, role, locator, kind="v2"))
+        # Some v2 rows are lifecycle events (e.g. idle), with no conversation body.
+        if not recovered and role in {"user", "assistant", "tool"}:
+            body.finding("opencode_message_body_missing", path, message_id)
+        if data.get("error"):
+            body.add(
+                event,
+                json.dumps(data["error"], sort_keys=True),
+                "system",
+                f"{locator}/error",
+                kind="error",
+            )
+
+
 def _database(path: Path, family: str, body: _Body, observation: dict[str, Any]) -> None:
     connection = _connect(path)
     selected_digest = hashlib.sha256()
@@ -810,28 +864,32 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
                             f"{path}#part/{row['part_id']}",
                             kind="legacy",
                         )
-            if "session_message" in tables:
-                for row in rows(
-                    "SELECT id,type,seq,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,id",
-                    (body.native_id,),
-                ):
-                    data = json.loads(row["data"])
-                    content = data.get("content", data.get("text", ""))
-                    body.add(
-                        {"id": row["id"], "timestamp": row["time_created"]},
-                        content,
-                        _role(row["type"]),
-                        f"{path}#session_message/{row['id']}",
-                        kind="v2",
-                    )
-                    if data.get("error"):
-                        body.add(
-                            {"id": row["id"], "timestamp": row["time_created"]},
-                            json.dumps(data["error"], sort_keys=True),
-                            "system",
-                            f"{path}#session_message/{row['id']}/error",
-                            kind="error",
-                        )
+            if {"session_message", "session_part"} <= tables:
+                _opencode_v2(
+                    rows(
+                        """
+                        SELECT m.id,m.type,m.seq,m.time_created,m.data,
+                               p.ordinal AS part_ordinal,p.type AS part_type,p.data AS part_data
+                        FROM session_message m
+                        LEFT JOIN session_part p
+                          ON p.session_id=m.session_id AND p.message_id=m.id
+                        WHERE m.session_id=?
+                        ORDER BY m.seq,m.id,p.ordinal
+                        """,
+                        (body.native_id,),
+                    ),
+                    path,
+                    body,
+                )
+            elif "session_message" in tables:
+                _opencode_v2(
+                    rows(
+                        "SELECT id,type,seq,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,id",
+                        (body.native_id,),
+                    ),
+                    path,
+                    body,
+                )
             if not ({"message", "session_message"} & tables):
                 body.finding("unsupported_database_schema", path)
         elif family == "antigravity":

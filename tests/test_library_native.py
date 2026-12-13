@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from conversation_corpus_engine.library_native import _protobuf_strings, iter_estate
+from conversation_corpus_engine.library_store import Library
 
 
 def estate(tmp_path: Path, rows, observations=()):
@@ -438,6 +439,78 @@ def test_opencode_reads_legacy_and_v2_in_read_only_mode(tmp_path):
     assert source.read_bytes() == before
     assert item.provenance["source_sha256"]
     assert item.provenance["hash_scope"] == "selected-native-records"
+
+
+@pytest.mark.parametrize("gap", [None, "missing", "invalid"])
+def test_opencode_recovers_ordered_v2_parts_and_revises_prior_body(tmp_path, gap):
+    source = tmp_path / "opencode.db"
+    inventory = estate(tmp_path, [("opencode", "s", source)])
+    with sqlite3.connect(source) as c:
+        c.execute(
+            "CREATE TABLE session_message ("
+            "id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INT, time_created INT, data TEXT)"
+        )
+        c.executemany(
+            "INSERT INTO session_message VALUES (?, 's', ?, ?, 1, ?)",
+            [
+                ("u", "user", 1, '{"text":"inline question"}'),
+                ("a", "assistant", 2, '{"content":[]}'),
+                ("i", "assistant", 3, '{"content":"mirrored reply"}'),
+                ("done", "idle", 5, "{}"),
+            ],
+        )
+    prior = next(iter_estate(inventory))
+    with sqlite3.connect(source) as c:
+        c.execute(
+            "CREATE TABLE session_part ("
+            "message_id TEXT, session_id TEXT, ordinal INT, type TEXT, data TEXT, "
+            "PRIMARY KEY(message_id, ordinal))"
+        )
+        c.executemany(
+            "INSERT INTO session_part VALUES (?,?,?,?,?)",
+            [
+                ("a", "s", 11, "text", '{"text":"later"}'),
+                ("a", "s", 2, "reasoning", '{"text":"thinking"}'),
+                ("a", "s", 7, "tool", '{"state":{"output":"tool output"}}'),
+                ("a", "s", 5, "text", '{"text":"first reply"}'),
+                ("a", "other", 1, "text", '{"text":"another session"}'),
+                ("i", "s", 0, "text", '{"text":"mirrored reply"}'),
+            ],
+        )
+        if gap == "missing":
+            c.execute("INSERT INTO session_message VALUES ('gap','s','assistant',4,1,'{}')")
+        if gap == "invalid":
+            c.execute("INSERT INTO session_part VALUES ('a','s',9,'text','not json')")
+    before = source.read_bytes()
+    recovered = next(iter_estate(inventory))
+    assert source.read_bytes() == before
+    assert [(m.channel, m.text) for m in recovered.messages if m.channel != "tool"] == [
+        ("typed", "inline question"),
+        ("thinking", "thinking"),
+        ("reply", "first reply"),
+        ("reply", "later"),
+        ("reply", "mirrored reply"),
+    ]
+    assert recovered.messages[3].role == "tool"
+    assert json.loads(recovered.messages[3].text)["state"]["output"] == "tool output"
+    assert (
+        recovered.messages[2]
+        .meta["source_locations"][0]["source_locator"]
+        .endswith("#session_part/a/5")
+    )
+    assert prior.provenance["source_sha256"] != recovered.provenance["source_sha256"]
+    assert recovered.extra["body_status"] == ("partial" if gap else "full")
+    if gap:
+        code = "opencode_message_body_missing" if gap == "missing" else "invalid_opencode_part"
+        assert any(finding.startswith(code + ":") for finding in recovered.extra["findings"])
+    else:
+        # The prior reader omitted empty inline headers without reporting a gap.
+        prior.extra.update(body_status="full", findings=[])
+    with Library.create(tmp_path / "library.sqlite") as library:
+        first = library.put(prior)
+        revised = library.put(recovered)
+        assert first["uid"] == revised["uid"]
+        assert revised["version"] == "1.1.0"
 
 
 def test_limits_and_malformed_lines_preserve_identity_and_report_partial(tmp_path):
