@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import json
 import sqlite3
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -453,7 +454,7 @@ def test_opencode_recovers_ordered_v2_parts_and_revises_prior_body(tmp_path, gap
         c.executemany(
             "INSERT INTO session_message VALUES (?, 's', ?, ?, 1, ?)",
             [
-                ("u", "user", 1, '{"text":"inline question"}'),
+                ("u", "user", 1, '{"content":[{"text":""}],"text":"inline question"}'),
                 ("a", "assistant", 2, '{"content":[]}'),
                 ("i", "assistant", 3, '{"content":"mirrored reply"}'),
                 ("done", "idle", 5, "{}"),
@@ -475,10 +476,12 @@ def test_opencode_recovers_ordered_v2_parts_and_revises_prior_body(tmp_path, gap
                 ("a", "s", 5, "text", '{"text":"first reply"}'),
                 ("a", "other", 1, "text", '{"text":"another session"}'),
                 ("i", "s", 0, "text", '{"text":"mirrored reply"}'),
+                ("u", "s", 0, "text", '{"text":"  "}'),
             ],
         )
         if gap == "missing":
             c.execute("INSERT INTO session_message VALUES ('gap','s','assistant',4,1,'{}')")
+            c.execute("INSERT INTO session_part VALUES ('gap','s',0,'text',?)", ('{"text":""}',))
         if gap == "invalid":
             c.execute("INSERT INTO session_part VALUES ('a','s',9,'text','not json')")
     before = source.read_bytes()
@@ -503,14 +506,65 @@ def test_opencode_recovers_ordered_v2_parts_and_revises_prior_body(tmp_path, gap
     if gap:
         code = "opencode_message_body_missing" if gap == "missing" else "invalid_opencode_part"
         assert any(finding.startswith(code + ":") for finding in recovered.extra["findings"])
-    else:
-        # The prior reader omitted empty inline headers without reporting a gap.
-        prior.extra.update(body_status="full", findings=[])
+    # The prior reader omitted empty inline headers without reporting a gap.
+    prior.extra.update(body_status="full", findings=[])
     with Library.create(tmp_path / "library.sqlite") as library:
         first = library.put(prior)
-        revised = library.put(recovered)
+        if gap:
+            missing_prior_passage = deepcopy(recovered)
+            missing_prior_passage.messages.pop(0)
+            assert library.put(missing_prior_passage, reconcile=True)["disposition"] == (
+                "lower_body_coverage"
+            )
+        revised = library.put(recovered, reconcile=True)
         assert first["uid"] == revised["uid"]
         assert revised["version"] == "1.1.0"
+        assert library.record(first["uid"])["extra"]["body_status"] == (
+            "partial" if gap else "full"
+        )
+
+
+def test_opencode_folds_split_and_inline_mirrors_across_observed_copies(tmp_path):
+    inline = tmp_path / "first.db"
+    split = tmp_path / "second.db"
+    for path, content in ((inline, ["echo", "echo"]), (split, [])):
+        with sqlite3.connect(path) as c:
+            c.execute(
+                "CREATE TABLE session_message ("
+                "id TEXT, session_id TEXT, type TEXT, seq INT, time_created INT, data TEXT)"
+            )
+            c.execute(
+                "INSERT INTO session_message VALUES ('m','s','assistant',1,1,?)",
+                (json.dumps({"content": content}),),
+            )
+    with sqlite3.connect(split) as c:
+        c.execute(
+            "CREATE TABLE session_part ("
+            "message_id TEXT, session_id TEXT, ordinal INT, type TEXT, data TEXT)"
+        )
+        c.executemany(
+            "INSERT INTO session_part VALUES ('m','s',?,?,?)",
+            [
+                (1, "reasoning", '{"text":"thinking"}'),
+                (3, "text", '{"text":"echo"}'),
+                (5, "text", '{"text":"echo"}'),
+            ],
+        )
+    inventory = estate(
+        tmp_path,
+        [("opencode", "s", inline)],
+        [("opencode", str(path), "session_v2/s", "s") for path in (inline, split)],
+    )
+    item = next(iter_estate(inventory))
+    assert item.extra["body_status"] == "full"
+    replies = [message for message in item.messages if message.channel == "reply"]
+    assert [message.text for message in replies] == ["echo", "echo"]
+    for message, ordinal in zip(replies, (3, 5), strict=True):
+        assert [loc["source_locator"] for loc in message.meta["source_locations"]] == [
+            f"{inline}#session_message/m",
+            f"{split}#session_part/m/{ordinal}",
+        ]
+    assert [m.text for m in item.messages if m.channel == "thinking"] == ["thinking"]
 
 
 def test_limits_and_malformed_lines_preserve_identity_and_report_partial(tmp_path):

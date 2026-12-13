@@ -29,6 +29,7 @@ from typing import Any
 from .archive_model import Conversation, Message, to_iso
 
 READER = "library-native@1.1.2"
+OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 PROVIDERS = {
     "codex": "codex",
     "claude": "claudecode",
@@ -113,6 +114,7 @@ class _Body:
         self.versions: dict[str, str] = {}
         self.read_paths: set[str] = set()
         self.parent: str | None = None
+        self.opencode_v2_bodies: dict[tuple[str, str], dict[str, Message]] = defaultdict(dict)
 
     def finding(self, code: str, path: Path, detail: str = "") -> None:
         entry = f"{code}:{path}" + (f":{detail}" if detail else "")
@@ -126,14 +128,24 @@ class _Body:
                 observation.setdefault("native_identity", evidence)
 
     def add(
-        self, event: dict[str, Any], content: Any, role: str, locator: str, *, kind: str = ""
+        self,
+        event: dict[str, Any],
+        content: Any,
+        role: str,
+        locator: str,
+        *,
+        kind: str = "",
+        ignore_blank: bool = False,
     ) -> list[Message]:
         observed: list[Message] = []
         # Only an explicit native ID can prove replay across distinct sources.
         # A line/key suffix alone conflates unrelated anonymous occurrences.
         native_event = str(event.get("id") or event.get("uuid") or event.get("call_id") or locator)
         timestamp = to_iso(event.get("timestamp") or event.get("ts") or event.get("time_created"))
-        for index, (resolved_role, channel, text, extra) in enumerate(_blocks(content, role)):
+        blocks = _blocks(content, role)
+        if ignore_blank:
+            blocks = (block for block in blocks if block[2].strip())
+        for index, (resolved_role, channel, text, extra) in enumerate(blocks):
             identity = f"{kind}:{native_event}:{index}"
             signature = _digest([resolved_role, channel, text])
             location = {"source_locator": locator, "native_event_id": native_event}
@@ -748,11 +760,22 @@ def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> Non
                 role,
                 f"{path}#session_part/{part_ref}",
                 kind="v2-part",
+                ignore_blank=True,
             )
-            recovered |= bool(observed)
+            if observed:
+                body.opencode_v2_bodies[(message_id, "split")].update((m.id, m) for m in observed)
+                recovered = True
         if not recovered:
-            content = data.get("content") or data.get("text", "")
-            recovered = bool(body.add(event, content, role, locator, kind="v2"))
+            observed = body.add(
+                event, data.get("content"), role, locator, kind="v2", ignore_blank=True
+            )
+            if not observed:
+                observed = body.add(
+                    event, data.get("text"), role, locator, kind="v2", ignore_blank=True
+                )
+            if observed:
+                body.opencode_v2_bodies[(message_id, "inline")].update((m.id, m) for m in observed)
+                recovered = True
         # Some v2 rows are lifecycle events (e.g. idle), with no conversation body.
         if not recovered and role in {"user", "assistant", "tool"}:
             body.finding("opencode_message_body_missing", path, message_id)
@@ -764,6 +787,43 @@ def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> Non
                 f"{locator}/error",
                 kind="error",
             )
+
+
+def _fold_opencode_v2_mirrors(body: _Body) -> None:
+    positions = {message.id: i for i, message in enumerate(body.messages)}
+    duplicates = set()
+    for (message_id, layout), split in body.opencode_v2_bodies.items():
+        if layout != "split":
+            continue
+        inline = body.opencode_v2_bodies.get((message_id, "inline"))
+        if not inline:
+            continue
+        # Match the inline body in order while skipping split-only blocks.
+        # A different inline sequence is evidence, even if some text agrees.
+        remaining = iter(split.values())
+        mirrors = []
+        for message in inline.values():
+            part = next(
+                (
+                    candidate
+                    for candidate in remaining
+                    if (candidate.role, candidate.channel, candidate.text)
+                    == (message.role, message.channel, message.text)
+                ),
+                None,
+            )
+            if part is None:
+                break
+            mirrors.append((part, message))
+        if len(mirrors) != len(inline):
+            continue
+        for part, mirror in mirrors:
+            first, later = sorted((part, mirror), key=lambda message: positions[message.id])
+            locations = first.meta["source_locations"]
+            locations.extend(loc for loc in later.meta["source_locations"] if loc not in locations)
+            duplicates.add(later.id)
+    if duplicates:
+        body.messages = [message for message in body.messages if message.id not in duplicates]
 
 
 def _database(path: Path, family: str, body: _Body, observation: dict[str, Any]) -> None:
@@ -865,6 +925,7 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
                             kind="legacy",
                         )
             if {"session_message", "session_part"} <= tables:
+                observation["reader"] = OPENCODE_V2_PARTS_READER
                 _opencode_v2(
                     rows(
                         """
@@ -1127,6 +1188,8 @@ def iter_estate(
                 declared = [(custody, "custody_path"), *declared]
             for source, key in declared:
                 _read_source(Path(source).expanduser(), family, body, str(key))
+            if body.opencode_v2_bodies:
+                _fold_opencode_v2_mirrors(body)
             if not declared:
                 body.finding("no_declared_source", Path(database))
             status = (
@@ -1139,7 +1202,11 @@ def iter_estate(
                 "source_file": primary.get("source_path", str(custody or database)),
                 "source_sha256": primary.get("sha256", ""),
                 "hash_scope": primary.get("hash_scope", "unmeasured"),
-                "reader": READER,
+                "reader": (
+                    OPENCODE_V2_PARTS_READER
+                    if any(o["reader"] == OPENCODE_V2_PARTS_READER for o in body.observations)
+                    else READER
+                ),
                 "inventory_database": str(database),
             }
             item = Conversation(
