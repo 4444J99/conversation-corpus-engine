@@ -1,0 +1,124 @@
+"""Cursor inventory and publication exercised with synthetic transcript files only."""
+
+import json
+from pathlib import Path
+
+from conversation_corpus_engine.cli import build_parser
+from conversation_corpus_engine.corpus_store import register_corpus_store
+from conversation_corpus_engine.library_build import build_library, publish_library, refresh_library
+from conversation_corpus_engine.library_commands import handle_library, open_library
+from conversation_corpus_engine.library_inventory import InventorySources, build_inventory
+from conversation_corpus_engine.library_native import iter_estate
+
+
+def write_transcript(path: Path, *records: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    return path
+
+
+def text(role: str, value: str) -> dict:
+    return {"role": role, "message": {"content": [{"type": "text", "text": value}]}}
+
+
+def test_cursor_transcripts_become_searchable_in_the_existing_library(tmp_path, capsys):
+    project, store, empty_archive, projects, archived = (
+        tmp_path / name for name in ("project", "store", "empty", "projects", "archived")
+    )
+    for directory in (project, store, empty_archive, projects, archived):
+        directory.mkdir()
+    register_corpus_store(project, store)
+    manifest = {"schema": "cce.library-sources.v1", "archives": [str(empty_archive)]}
+    generation = Path(build_library(manifest, project_root=project, store_root=store)["generation"])
+    publish_library(generation, project_root=project, store_root=store)
+    transcripts = projects / "sample" / "agent-transcripts"
+    root = write_transcript(
+        transcripts / "parent" / "parent.jsonl",
+        text("user", "Synthetic telescope prompt"),
+        text("assistant", "Synthetic telescope reply"),
+        {"type": "turn_ended", "status": "success"},
+    )
+    failure = {"type": "turn_ended", "status": "error", "error": "Synthetic aperture failure"}
+    child = write_transcript(transcripts / "parent" / "subagents" / "child.jsonl", failure)
+    duplicate = archived / "parent" / "0-parent" / root.name
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_bytes(root.read_bytes())
+    write_transcript(archived / "separate" / "0-separate.jsonl", failure)
+    out = tmp_path / "inventory"
+    args = build_parser().parse_args(
+        [
+            "library",
+            "inventory",
+            "--cursor-projects",
+            str(projects),
+            "--cursor-archive-dir",
+            str(archived),
+            "--out",
+            str(out),
+        ]
+    )
+    capsys.readouterr()
+    assert handle_library(args) == 0
+    receipt = json.loads(capsys.readouterr().out)["families"]["cursor"]
+    assert receipt["sessions_by_kind"] == {"root": 1, "subagent": 2}
+    assert receipt["folded_duplicates"] == 1
+    database = out / "session-corpus.db"
+    bodies = {item.source_id: item for item in iter_estate(database)}
+    assert all(item.extra["body_status"] == "full" for item in bodies.values())
+    assert bodies["child"].extra["parent_session_id"] == "parent"
+    assert bodies["separate"].extra["parent_session_id"] is None
+    assert bodies["child"].provenance["source_file"] == str(child)
+    assert (
+        bodies["child"]
+        .messages[0]
+        .meta["source_locations"][0]["source_locator"]
+        .endswith("#line-1")
+    )
+    assert [m.role for m in bodies["parent"].messages] == ["user", "assistant", "system"]
+    assert json.loads(bodies["child"].messages[0].text) == failure
+
+    manifest["estate_databases"] = [str(database)]
+    refreshed = refresh_library(manifest, project_root=project, store_root=store)
+    assert Path(refreshed["generation"]) == generation
+    _, reader = open_library(store)
+    with reader:
+        search = reader.search('"aperture failure"', providers=["cursor"])
+        assert {hit["uid"] for hit in search["hits"]} == {"cursor-child", "cursor-separate"}
+        digests = {row["uid"]: row["content_digest"] for row in reader.rows()}
+        assert digests["cursor-child"] == digests["cursor-separate"]
+
+    root.unlink()  # Only the verified archived copy remains in the next inventory.
+    out = tmp_path / "next-inventory"
+    build_inventory(
+        InventorySources(cursor_projects=[projects], cursor_archive_dirs=[archived]), out
+    )
+    manifest["estate_databases"] = [str(out / "session-corpus.db")]
+    refresh_library(manifest, project_root=project, store_root=store)
+    _, reader = open_library(store)
+    with reader:
+        assert {row["uid"]: row["content_digest"] for row in reader.rows()} == digests
+
+
+def test_cursor_reports_lost_rows_and_does_not_follow_outside_paths(tmp_path):
+    projects = tmp_path / "projects"
+    transcripts = projects / "project" / "agent-transcripts"
+    transcript = write_transcript(
+        transcripts / "retained" / "retained.jsonl", text("user", "Retained prompt")
+    )
+    with transcript.open("a", encoding="utf-8") as stream:
+        stream.write("{invalid json\n")
+        stream.write('{"role":"assistant","message":{"content":[]}}\n')
+    outside = write_transcript(tmp_path / "outside.jsonl", text("user", "Out of scope"))
+    escaped = transcripts / "escaped" / "escaped.jsonl"
+    escaped.parent.mkdir()
+    escaped.symlink_to(outside)
+    out = tmp_path / "inventory"
+    receipt = build_inventory(InventorySources(cursor_projects=[projects]), out)
+    assert receipt["families"]["cursor"]["findings_by_code"] == {"symlink_escape": 1}
+    (item,) = iter_estate(out / "session-corpus.db")
+    assert item.source_id == "retained"
+    assert item.extra["body_status"] == "partial"
+    assert {value.split(":", 1)[0] for value in item.extra["findings"]} == {
+        "invalid_json",
+        "cursor_message_body_missing",
+    }

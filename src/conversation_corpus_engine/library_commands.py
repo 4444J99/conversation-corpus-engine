@@ -909,6 +909,8 @@ def add_library_parser(subparsers: Any) -> Any:
         ("--copilot-state-dir", "Copilot session-state directory (one folder per session)"),
         ("--copilot-database", "Copilot session-store SQLite database"),
         ("--opencode-database", "OpenCode SQLite database"),
+        ("--cursor-projects", "Cursor projects directory containing agent transcripts"),
+        ("--cursor-archive-dir", "Cursor directory of reversibly archived transcripts"),
     ):
         inventory.add_argument(
             flag,
@@ -1402,6 +1404,8 @@ def _inventory_command(args: argparse.Namespace) -> int:
             copilot_state_dirs=args.copilot_state_dir,
             copilot_databases=args.copilot_database,
             opencode_databases=args.opencode_database,
+            cursor_projects=args.cursor_projects,
+            cursor_archive_dirs=args.cursor_archive_dir,
         ),
         args.out,
         max_seconds=args.max_seconds,
