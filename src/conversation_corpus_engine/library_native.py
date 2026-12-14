@@ -584,11 +584,11 @@ def _cursor(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) 
         body.finding("identity_mismatch", path)
         return
     body.identity(path, {"session_id": sid, "evidence": "transcript_filename"})
-    for line, record in records:
+    for ordinal, (line, record) in enumerate(records, 1):
         locator = f"{path}#line-{line}"
-        # Cursor records can lack event IDs. Their physical line numbers
-        # identify occurrences independently of the live or archived path.
-        event = {**record, "id": record.get("id") or record.get("uuid") or f"line-{line}"}
+        # Use the record's position after blank lines have been removed. The
+        # locator still points to the actual source line in each copy.
+        event = {**record, "id": record.get("id") or record.get("uuid") or f"record-{ordinal}"}
         if record.get("type") == "turn_ended":
             status = record.get("status")
             if not isinstance(status, str) or not status:

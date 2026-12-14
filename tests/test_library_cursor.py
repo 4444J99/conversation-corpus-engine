@@ -40,9 +40,12 @@ def test_cursor_transcripts_become_searchable_in_the_existing_library(tmp_path, 
     )
     failure = {"type": "turn_ended", "status": "error", "error": "Synthetic aperture failure"}
     child = write_transcript(transcripts / "parent" / "subagents" / "child.jsonl", failure)
-    duplicate = archived / "parent" / "0-parent" / root.name
+    duplicate = projects / "z-other" / "agent-transcripts" / "parent" / root.name
     duplicate.parent.mkdir(parents=True)
     duplicate.write_bytes(root.read_bytes())
+    archived_root = archived / "parent" / "0-parent" / root.name
+    archived_root.parent.mkdir(parents=True)
+    archived_root.write_bytes(b"\n" + root.read_bytes())
     write_transcript(archived / "separate" / "0-separate.jsonl", failure)
     out = tmp_path / "inventory"
     args = build_parser().parse_args(
@@ -75,6 +78,12 @@ def test_cursor_transcripts_become_searchable_in_the_existing_library(tmp_path, 
         .endswith("#line-1")
     )
     assert [m.role for m in bodies["parent"].messages] == ["user", "assistant", "system"]
+    assert {
+        obj["source_locator"] for obj in bodies["parent"].messages[0].meta["source_locations"]
+    } == {
+        f"{root}#line-1",
+        f"{archived_root}#line-2",
+    }
     assert json.loads(bodies["child"].messages[0].text) == failure
 
     manifest["estate_databases"] = [str(database)]
@@ -87,7 +96,9 @@ def test_cursor_transcripts_become_searchable_in_the_existing_library(tmp_path, 
         digests = {row["uid"]: row["content_digest"] for row in reader.rows()}
         assert digests["cursor-child"] == digests["cursor-separate"]
 
-    root.unlink()  # Only the verified archived copy remains in the next inventory.
+    # Only the archived copy remains in the next inventory.
+    root.unlink()
+    duplicate.unlink()
     out = tmp_path / "next-inventory"
     build_inventory(
         InventorySources(cursor_projects=[projects], cursor_archive_dirs=[archived]), out
