@@ -302,7 +302,14 @@ Source flags, each repeatable and read in the order given (a path declared twice
 | `--copilot-state-dir DIR` | Copilot `session-state` directory, one folder per session |
 | `--copilot-database FILE` | Copilot session-store database |
 | `--opencode-database FILE` | OpenCode database |
+| `--cursor-projects DIR` | Cursor projects directory. Each project's `agent-transcripts/<id>/<id>.jsonl` and `subagents/*.jsonl` are read in place |
+| `--cursor-archive-dir DIR` | Cursor archive directory containing `<id>/0-<id>/<id>.jsonl` session directories or individually archived `<id>/0-<id>.jsonl` children |
 | `--max-seconds N` | Wall-clock budget (default 7200) |
+
+Cursor child transcripts are separate sessions. A child in its parent's `subagents` directory
+retains that parent link. A separately archived child supplies a parent link only if a declared
+copy still records the relationship. Cursor turn outcomes are readable as system passages,
+including error-only sessions. Both messages and turn outcomes point to their original JSONL lines.
 
 For OpenCode v2, the native reader links `session_part` to `session_message` within the same
 session. It reads messages by sequence and their parts by ordinal. Text, reasoning, and tool

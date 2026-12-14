@@ -30,6 +30,7 @@ from .archive_model import Conversation, Message, to_iso
 
 READER = "library-native@1.1.2"
 OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
+CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
 PROVIDERS = {
     "codex": "codex",
     "claude": "claudecode",
@@ -577,6 +578,42 @@ def _copilot(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body)
             body.add(record, data["message"], "system", locator, kind=kind)
 
 
+def _cursor(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) -> None:
+    sid = body.native_id
+    if path.stem != sid and not (path.stem == f"0-{sid}" and path.parent.name == sid):
+        body.finding("identity_mismatch", path)
+        return
+    body.identity(path, {"session_id": sid, "evidence": "transcript_filename"})
+    for ordinal, (line, record) in enumerate(records, 1):
+        locator = f"{path}#line-{line}"
+        # Use the record's position after blank lines have been removed. The
+        # locator still points to the actual source line in each copy.
+        event = {**record, "id": record.get("id") or record.get("uuid") or f"record-{ordinal}"}
+        if record.get("type") == "turn_ended":
+            status = record.get("status")
+            if not isinstance(status, str) or not status:
+                body.finding("cursor_turn_status_missing", path, str(line))
+                continue
+            outcome = {"type": "turn_ended", "status": status}
+            if record.get("error") is not None:
+                outcome["error"] = record["error"]
+            body.add(
+                event,
+                json.dumps(outcome, ensure_ascii=False, sort_keys=True),
+                "system",
+                locator,
+                kind="turn_ended",
+            )
+            continue
+        role = record.get("role")
+        message = record.get("message")
+        if role not in ("user", "assistant", "tool", "system") or not isinstance(message, dict):
+            body.finding("unsupported_cursor_record", path, str(line))
+            continue
+        if not body.add(event, message.get("content"), role, locator, ignore_blank=True):
+            body.finding("cursor_message_body_missing", path, str(line))
+
+
 def _native_records(
     family: str, records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body
 ) -> None:
@@ -586,6 +623,8 @@ def _native_records(
         _claude(records, path, body)
     elif family == "copilot":
         _copilot(records, path, body)
+    elif family == "cursor":
+        _cursor(records, path, body)
     elif family == "gemini":
         for line, record in records:
             _gemini_record(record, path, body, f"{path}#line-{line}")
@@ -1062,7 +1101,7 @@ def _read_source(
     observation: dict[str, Any] = {
         "source_path": identity,
         "object_key": object_key,
-        "reader": READER,
+        "reader": CURSOR_TRANSCRIPT_READER if family == "cursor" else READER,
     }
     if observation in body.observations:
         return
@@ -1230,6 +1269,8 @@ def iter_estate(
                 "reader": (
                     OPENCODE_V2_PARTS_READER
                     if any(o["reader"] == OPENCODE_V2_PARTS_READER for o in body.observations)
+                    else CURSOR_TRANSCRIPT_READER
+                    if family == "cursor"
                     else READER
                 ),
                 "inventory_database": str(database),

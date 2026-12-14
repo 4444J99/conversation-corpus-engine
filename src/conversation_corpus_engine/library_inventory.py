@@ -17,6 +17,7 @@ existing library does not grow duplicate records:
 * Gemini and Antigravity: the ids in census files and conversation databases.
 * Copilot: session-store rows and ``session-state`` directory names.
 * OpenCode: ``session`` and ``session_v2`` rows.
+* Cursor: transcript file names, with child-to-parent links from the ``subagents`` layout.
 
 Processing order is fixed so a rerun over the same sources gives the same inventory: families are
 independent; Codex reads every state database (declaration order) before every rollout, so parent
@@ -57,7 +58,7 @@ RECEIPT_SCHEMA = "cce.library-inventory-receipt"
 RECEIPT_SCHEMA_VERSION = 1
 DATABASE_NAME = "session-corpus.db"
 RECEIPT_NAME = "inventory-receipt.json"
-FAMILIES = ("claude", "codex", "gemini", "antigravity", "copilot", "opencode")
+FAMILIES = ("claude", "codex", "gemini", "antigravity", "copilot", "opencode", "cursor")
 DEFAULT_MAX_SECONDS = 7200.0
 CODEX_STATE_DATABASE = "state_5.sqlite"
 CODEX_HEAD_LINES = 64
@@ -90,6 +91,8 @@ class InventorySources:
     copilot_state_dirs: Sequence[Path] = ()
     copilot_databases: Sequence[Path] = ()
     opencode_databases: Sequence[Path] = ()
+    cursor_projects: Sequence[Path] = ()
+    cursor_archive_dirs: Sequence[Path] = ()
 
     def declared(self) -> dict[str, list[str]]:
         names = (
@@ -101,6 +104,8 @@ class InventorySources:
             "copilot_state_dirs",
             "copilot_databases",
             "opencode_databases",
+            "cursor_projects",
+            "cursor_archive_dirs",
         )
         return {name: [str(Path(p).absolute()) for p in getattr(self, name)] for name in names}
 
@@ -1674,6 +1679,57 @@ def _receipt(
     }
 
 
+def _cursor_layout(root: Path, path: Path, *, archived: bool) -> tuple[str, str, str | None] | None:
+    parts = path.relative_to(root).parts
+    sid = path.stem
+    if archived:
+        # A retired root can retain its child directory; a separately retired
+        # child only has its own identity in this layout.
+        match parts:
+            case (owner, filename) if filename == f"0-{owner}.jsonl":
+                return owner, "subagent", None
+            case (owner, member, _) if member == f"0-{owner}" and sid == owner:
+                return sid, "root", None
+            case (owner, member, "subagents", _) if member == f"0-{owner}":
+                return sid, "subagent", owner
+        return None
+    match parts:
+        case (_, "agent-transcripts", owner, _) if sid == owner:
+            return sid, "root", None
+        case (_, "agent-transcripts", owner, "subagents", _):
+            return sid, "subagent", owner
+    return None
+
+
+def _cursor(run: _Run, projects: Sequence[Path], archives: Sequence[Path]) -> None:
+    family = "cursor"
+    candidates = {}
+    for declarations, archived in ((projects, False), (archives, True)):
+        for root in _roots(run, family, declarations):
+            for path in _walk_files(run, family, root, root, (".jsonl",)):
+                identity = _cursor_layout(root, path, archived=archived)
+                if identity is None:
+                    continue
+                if not path.is_file():
+                    _unresolved(run.conn, family, path, "transcript", "source_not_regular_file")
+                    continue
+                candidates[path] = identity
+    for path in _fold(run, family, list(candidates), scope=candidates.__getitem__):
+        run.check()
+        sid, kind, parent = candidates[path]
+        with _source(run, family, path, "transcript"):
+            _upsert(
+                run.conn,
+                family,
+                sid,
+                path,
+                kind=kind,
+                parent=parent,
+                title=f"Cursor session {sid}",
+            )
+            _observe(run.conn, family, path, "transcript", sid)
+
+
 def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -1728,6 +1784,7 @@ def build_inventory(
             _claude(run, sources.claude_projects)
             _copilot(run, sources.copilot_state_dirs, sources.copilot_databases)
             _opencode(run, sources.opencode_databases)
+            _cursor(run, sources.cursor_projects, sources.cursor_archive_dirs)
         except _Deadline:
             complete = False
         conn.execute("COMMIT")
