@@ -328,6 +328,30 @@ Sources are never written: no byte of any source file, SQLite sidecars included,
 
 A build reads each body through the native readers described above. A session whose transcript is not under a declared root stays a metadata-only record, so list the archived copies you want searched.
 
+## Read a saved Jules session
+
+Use the native session ID from an existing private Jules task export. Its
+`sessions/<id>/` directory must contain `session.json`, `activities.json`,
+and the exporter's completion marker `summary.md`.
+
+```sh
+cce library read-jules 123 --export-root /private/jules-export
+cce library read-jules 123 --export-root /private/jules-export --passage prompt
+```
+
+The first command lists passage keys and their JSON source locations in export
+order. The second opens the initial task description. Use a listed passage key
+to read a recorded reply, feedback event, or failure message. Roles describe
+the provider's event fields. A feedback event can carry an external origin,
+which the reader returns when present.
+
+Contents pages contain up to 50 entries by default (100 maximum). A passage
+read returns 4,000 characters by default (16,000 maximum). Use the returned
+`next_offset` as `--offset` and, for a passage, `content_digest` as
+`--digest` to resume. The command reads the saved session directly, without
+network access, a new copy, or the main library's publication lock. Jules
+passages opened this way are outside unified search.
+
 ## Web captures
 
 A capture tool that fetches saved web pages writes *shards*: JSONL files with one row per page attempt. `cce library build` reads them through the `web_captures` key of the source manifest, the same intake as the other sources, so a saved page is searchable like a chat and is bounded, receipted and published the same way. The key lists absolute paths: a shard file, or a folder whose `*.jsonl` files (at any depth, symlinks never followed) are read in name order. Both `capture-shard.v1` pages and `wikipedia-article.v1` articles are supported. Select body shards explicitly; clip ledgers, receipt files, fetch logs and manifests are operational state, not page text. Intake does not fetch URLs.

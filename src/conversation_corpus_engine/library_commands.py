@@ -31,6 +31,7 @@ from .library_build import (
 from .library_cards import export_cards, is_card_folder, verify_cards
 from .library_export import EXPORT_PROFILES, LEGACY_PROFILE, export_library, verify_export
 from .library_inventory import DEFAULT_MAX_SECONDS, InventorySources, build_inventory
+from .library_jules import read_jules
 from .library_lease import DIRECTORY, read_generation_lease, read_lease
 from .library_messages import read_message, search_messages
 from .library_passages import PASSAGE_LIMIT
@@ -771,6 +772,13 @@ def add_library_parser(subparsers: Any) -> Any:
     web_read.add_argument("--offset", type=int, default=0)
     web_read.add_argument("--limit", type=int, default=4_000, help="Maximum characters")
     web_read.add_argument("--digest", help="Require the same content digest when resuming a read")
+    jules = sub.add_parser("read-jules", help="Read a session from a private Jules task export")
+    jules.add_argument("session", help="Native session ID (the folder name under sessions/)")
+    jules.add_argument("--export-root", required=True, type=Path)
+    jules.add_argument("--passage", help="Passage key from the session contents")
+    jules.add_argument("--offset", type=int, default=0, help="Entry or character offset")
+    jules.add_argument("--limit", type=int, help="Maximum entries or characters")
+    jules.add_argument("--digest", help="Require the same content digest when resuming a passage")
     links = sub.add_parser(
         "browser-links",
         help="Export the browser-state canonical links as one note per URL for a documents root",
@@ -1440,6 +1448,17 @@ def handle_library(args: argparse.Namespace) -> int:
         if args.action == "read-web-capture":
             result = read_web_capture(
                 args.shard, args.page, offset=args.offset, limit=args.limit, digest=args.digest
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
+        if args.action == "read-jules":
+            result = read_jules(
+                args.export_root,
+                args.session,
+                passage=args.passage,
+                offset=args.offset,
+                limit=args.limit,
+                digest=args.digest,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
