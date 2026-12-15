@@ -5,6 +5,7 @@ import json
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,77 @@ def write_markdown(path: Path, content: str) -> None:
 
 def tokenize(text: str) -> list[str]:
     return TOKEN_RE.findall((text or "").lower())
+
+
+# Title/phrase comparison keeps single-character identifiers (e.g. "Python 3" vs
+# "Python 2") and identifier-significant symbols (e.g. "C++" vs "C#"), which the
+# retrieval tokenizer drops, while still ignoring ordinary punctuation.
+COMPARE_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+#-]*")
+_COMPARE_TOKEN_CHAR_SET = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_+#-")
+_NORMALIZED_COMPARE_CACHE_MAX_LEN = 512
+_LITERAL_MATCH_MAX_ATTEMPTS = 64
+
+
+def compare_tokens(text: str) -> list[str]:
+    return COMPARE_TOKEN_RE.findall((text or "").lower())
+
+
+@lru_cache(maxsize=4096)
+def _normalized_compare_text_cached(text: str) -> str:
+    return " ".join(compare_tokens(text))
+
+
+def normalized_compare_text(text: str) -> str:
+    if not text:
+        return ""
+    if len(text) <= _NORMALIZED_COMPARE_CACHE_MAX_LEN:
+        return _normalized_compare_text_cached(text)
+    return " ".join(compare_tokens(text))
+
+
+def _compare_content_tokens(text: str) -> set[str]:
+    return {token for token in compare_tokens(text) if token not in STOP_WORDS}
+
+
+def _contains_bounded_literal(norm_needle: str, lower_haystack: str) -> bool | None:
+    """Fast path: match literal needle occurrences bounded by non-token characters.
+
+    Returns True/False when resolved within the attempt cap, or None to fall back to
+    full compare-token normalization (avoiding quadratic scans on repeated substrings).
+    """
+    needle_len = len(norm_needle)
+    haystack_len = len(lower_haystack)
+    start = 0
+    attempts = 0
+    while True:
+        idx = lower_haystack.find(norm_needle, start)
+        if idx < 0:
+            return False
+        end = idx + needle_len
+        left_ok = idx == 0 or lower_haystack[idx - 1] not in _COMPARE_TOKEN_CHAR_SET
+        right_ok = end == haystack_len or lower_haystack[end] not in _COMPARE_TOKEN_CHAR_SET
+        if left_ok and right_ok:
+            return True
+        attempts += 1
+        if attempts >= _LITERAL_MATCH_MAX_ATTEMPTS:
+            return None
+        start = idx + 1
+
+
+def contains_compare_phrase(needle: str, haystack: str) -> bool:
+    """Match a punctuation-normalized phrase at exact compare-token boundaries."""
+    norm_needle = normalized_compare_text(needle)
+    if not norm_needle:
+        return False
+    lower_haystack = (haystack or "").lower()
+    if not lower_haystack:
+        return False
+    if _contains_bounded_literal(norm_needle, lower_haystack) is True:
+        return True
+    if not all(token in lower_haystack for token in norm_needle.split()):
+        return False
+    norm_haystack = normalized_compare_text(lower_haystack)
+    return bool(norm_haystack) and f" {norm_needle} " in f" {norm_haystack} "
 
 
 def unique_preserve(values: list[str]) -> list[str]:
@@ -394,54 +466,60 @@ def build_documents(root: Path) -> dict[str, Any]:
     }
 
 
+def exact_alias_label_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
+    """Canonical label tokens of entities whose label or alias the query matches at token boundaries."""
+    labels: list[str] = []
+    for label, aliases in corpus.get("entity_alias_map", {}).items():
+        label_tokens = tokenize(label)
+        label_exact = bool(label_tokens) and contains_compare_phrase(label, query)
+        alias_exact = False
+        for alias in aliases:
+            if not alias or not _compare_content_tokens(alias):
+                continue
+            if contains_compare_phrase(alias, query):
+                alias_exact = True
+                break
+        if label_exact or alias_exact:
+            labels.extend(label_tokens)
+    return unique_preserve([token for token in labels if token not in STOP_WORDS])
+
+
 def expand_query_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
     base_tokens = tokenize(query)
-    base_token_set = set(token for token in base_tokens if token not in STOP_WORDS)
+    base_token_set = {token for token in base_tokens if token not in STOP_WORDS}
+    query_compare = _compare_content_tokens(query)
     expanded = list(base_tokens)
     lower_query = query.lower()
 
     for token in base_tokens:
         expanded.extend(QUERY_SYNONYMS.get(token, []))
 
-    for label, aliases in corpus.get("entity_alias_map", {}).items():
-        label_tokens = tokenize(label)
-        alias_text = " ".join(aliases).lower()
-        label_token_overlap = base_token_set & set(
-            token for token in label_tokens if token not in STOP_WORDS
-        )
-        alias_token_overlap = False
-        for alias in aliases:
-            alias_tokens = set(token for token in tokenize(alias) if token not in STOP_WORDS)
-            if base_token_set & alias_tokens:
-                alias_token_overlap = True
-                break
-        if (
-            label.lower() in lower_query
-            or label_token_overlap
-            or alias_text
-            and any(alias.lower() in lower_query for alias in aliases if alias)
-            or alias_token_overlap
-        ):
-            expanded.extend(label_tokens)
+    expanded.extend(exact_alias_label_tokens(query, corpus))
 
     for family_id, themes in corpus.get("family_theme_map", {}).items():
-        if family_id and any(theme in lower_query for theme in themes):
+        matched_themes = [theme for theme in themes if theme in base_token_set]
+        theme_trigger = len(matched_themes) >= 2 or (len(themes) == 1 and len(matched_themes) == 1)
+        if family_id and theme_trigger:
             expanded.extend(themes[:4])
-            expanded.extend(
-                tokenize(
-                    corpus.get("family_entity_map", {}).get(family_id, [""])[0]
-                    if corpus.get("family_entity_map", {}).get(family_id)
-                    else ""
-                )
-            )
+            entity_list = corpus.get("family_entity_map", {}).get(family_id, [])
+            if entity_list:
+                first_entity_tokens = tokenize(entity_list[0])
+                if len(first_entity_tokens) <= 4:
+                    expanded.extend(first_entity_tokens)
         for document in corpus.get("family_docs", []):
             if document.get("family_id") != family_id:
                 continue
             title = document.get("title", "").lower()
-            if title and title in lower_query:
+            title_compare = _compare_content_tokens(title)
+            if title and (
+                contains_compare_phrase(title, lower_query)
+                or (title_compare and title_compare.issubset(query_compare))
+            ):
                 expanded.extend(themes[:4])
                 for label in corpus.get("family_entity_map", {}).get(family_id, [])[:4]:
-                    expanded.extend(tokenize(label))
+                    label_toks = tokenize(label)
+                    if len(label_toks) <= 4:
+                        expanded.extend(label_toks)
                 break
 
     filtered = [token for token in expanded if token not in STOP_WORDS]
@@ -455,6 +533,8 @@ def score_document(
     *,
     family_context: dict[str, float] | None = None,
     thread_context: dict[str, float] | None = None,
+    raw_query_tokens: list[str] | None = None,
+    alias_tokens: list[str] | None = None,
 ) -> tuple[float, dict[str, float]]:
     if not query_tokens:
         return 0.0, {}
@@ -464,16 +544,104 @@ def score_document(
     lower_text = (document.get("text") or "").lower()
     vector_terms = document.get("vector_terms") or {}
 
-    token_hits = sum(1 for token in query_tokens if token in lower_text or token in lower_title)
-    title_hits = sum(1 for token in query_tokens if token in lower_title)
-    text_hits = sum(1 for token in query_tokens if token in lower_text)
-    coverage = token_hits / max(1, len(query_tokens))
-    title_boost = title_hits / max(1, len(query_tokens))
-    text_boost = text_hits / max(1, len(query_tokens))
-    vector_score = sum(vector_terms.get(token, 0.0) for token in query_tokens)
-    phrase_boost = (
-        0.8 if lower_query and (lower_query in lower_title or lower_query in lower_text) else 0.0
+    base_tokens = raw_query_tokens if raw_query_tokens is not None else tokenize(query)
+    raw_content = unique_preserve([token for token in base_tokens if token not in STOP_WORDS])
+    if not raw_content:
+        raw_content = list(query_tokens)
+    # An exact registered alias/label match names the same entity, so its canonical
+    # label tokens count as query support rather than as weaker thematic expansion.
+    alias_extra = [
+        token
+        for token in unique_preserve(list(alias_tokens or []))
+        if token not in STOP_WORDS and token not in raw_content
+    ]
+    support_tokens = raw_content + alias_extra
+    support_set = set(support_tokens)
+    # Curated QUERY_SYNONYMS (e.g. "actions" -> "implement"/"task"/"todo"/"pressure")
+    # represent intentional ledger/query alternatives, distinct from weaker corpus-derived
+    # thematic expansion. Score them per raw query token without diluting literal matches.
+    synonym_groups: list[tuple[str, list[str]]] = []
+    synonym_set: set[str] = set()
+    for token in raw_content:
+        syns = [
+            s
+            for s in unique_preserve(QUERY_SYNONYMS.get(token, []))
+            if s not in STOP_WORDS and s not in support_set
+        ]
+        if syns:
+            synonym_groups.append((token, syns))
+            synonym_set.update(syns)
+    expanded_only = [
+        token for token in query_tokens if token not in support_set and token not in synonym_set
+    ]
+
+    raw_size = max(1, len(support_tokens))
+    token_hits = sum(1 for token in support_tokens if token in lower_text or token in lower_title)
+    title_hits = sum(1 for token in support_tokens if token in lower_title)
+    text_hits = sum(1 for token in support_tokens if token in lower_text)
+    coverage = token_hits / raw_size
+    title_boost = title_hits / raw_size
+    text_boost = text_hits / raw_size
+    raw_vector_score = sum(vector_terms.get(token, 0.0) for token in support_tokens) / raw_size
+
+    synonym_coverage = 0.0
+    synonym_title_boost = 0.0
+    synonym_text_boost = 0.0
+    synonym_vector_score = 0.0
+    if synonym_groups:
+        # Curated synonyms count only as whole compare tokens, so "same" inside
+        # "sesame" is not synonym support while standalone "Merge records" is.
+        title_compare_tokens = set(compare_tokens(lower_title))
+        text_compare_tokens = set(compare_tokens(lower_text))
+
+        def _syn_in(syns: list[str], tokens: set[str]) -> bool:
+            return any(set(compare_tokens(s)) <= tokens and compare_tokens(s) for s in syns)
+
+        syn_any_hits = sum(
+            1
+            for token, syns in synonym_groups
+            if token not in lower_title
+            and token not in lower_text
+            and (_syn_in(syns, title_compare_tokens) or _syn_in(syns, text_compare_tokens))
+        )
+        syn_title_hits = sum(
+            1
+            for token, syns in synonym_groups
+            if token not in lower_title and _syn_in(syns, title_compare_tokens)
+        )
+        syn_text_hits = sum(
+            1
+            for token, syns in synonym_groups
+            if token not in lower_text and _syn_in(syns, text_compare_tokens)
+        )
+        syn_vec_sum = sum(
+            max((vector_terms.get(s, 0.0) for s in syns), default=0.0)
+            for token, syns in synonym_groups
+            if vector_terms.get(token, 0.0) == 0.0
+        )
+        synonym_coverage = syn_any_hits / raw_size
+        synonym_title_boost = syn_title_hits / raw_size
+        synonym_text_boost = syn_text_hits / raw_size
+        synonym_vector_score = syn_vec_sum / raw_size
+
+    expanded_coverage = 0.0
+    expanded_vector_score = 0.0
+    if expanded_only:
+        exp_size = len(expanded_only)
+        exp_hits = sum(1 for token in expanded_only if token in lower_text or token in lower_title)
+        expanded_coverage = exp_hits / exp_size
+        expanded_vector_score = (
+            sum(vector_terms.get(token, 0.0) for token in expanded_only) / exp_size
+        )
+
+    vector_score = raw_vector_score + (0.6 * synonym_vector_score) + (0.25 * expanded_vector_score)
+    # Match query phrases at compare-token boundaries so numeral/identifier prefixes
+    # such as "Python 3" do not match "Python 30 notes".
+    phrase_hit = bool(lower_query) and (
+        contains_compare_phrase(lower_query, lower_title)
+        or contains_compare_phrase(lower_query, lower_text)
     )
+    phrase_boost = 0.8 if phrase_hit else 0.0
 
     family_prior = 0.0
     for family_id in document.get("family_ids", []):
@@ -486,6 +654,8 @@ def score_document(
         and document.get("thread_uid") == document.get("canonical_thread_uid")
         and (
             coverage > 0
+            or synonym_coverage > 0
+            or expanded_coverage > 0
             or vector_score > 0
             or phrase_boost > 0
             or family_prior > 0
@@ -499,6 +669,8 @@ def score_document(
         "title_boost": round(title_boost, 4),
         "text_boost": round(text_boost, 4),
         "vector_score": round(vector_score, 4),
+        "synonym_coverage": round(synonym_coverage, 4),
+        "expanded_coverage": round(expanded_coverage, 4),
         "phrase_boost": round(phrase_boost, 4),
         "family_prior": round(family_prior, 4),
         "thread_prior": round(thread_prior, 4),
@@ -508,7 +680,18 @@ def score_document(
         (1.6 * coverage)
         + (0.9 * title_boost)
         + (0.35 * text_boost)
-        + (0.6 * vector_score)
+        + (0.9 * raw_vector_score)
+        + (
+            0.55
+            * (
+                (1.6 * synonym_coverage)
+                + (0.9 * synonym_title_boost)
+                + (0.35 * synonym_text_boost)
+                + (0.9 * synonym_vector_score)
+            )
+        )
+        + (0.25 * expanded_coverage)
+        + (0.2 * expanded_vector_score)
         + phrase_boost
         + (0.3 * family_prior)
         + (0.25 * thread_prior)
@@ -526,6 +709,8 @@ def rank_documents(
     family_context: dict[str, float] | None = None,
     thread_context: dict[str, float] | None = None,
     kind_multiplier: dict[str, float] | None = None,
+    raw_query_tokens: list[str] | None = None,
+    alias_tokens: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for document in documents:
@@ -535,6 +720,8 @@ def rank_documents(
             document,
             family_context=family_context,
             thread_context=thread_context,
+            raw_query_tokens=raw_query_tokens,
+            alias_tokens=alias_tokens,
         )
         multiplier = (kind_multiplier or {}).get(document["kind"], 1.0)
         score = round(score * multiplier, 4)
@@ -565,18 +752,16 @@ def lexical_support_for_tokens(tokens: list[str], document: dict[str, Any] | Non
 
 
 def matched_family_ids_for_query(query: str, corpus: dict[str, Any]) -> set[str]:
-    lower_query = query.lower()
-    query_token_set = set(token for token in tokenize(query) if token not in STOP_WORDS)
+    query_compare = _compare_content_tokens(query)
     matched: set[str] = set()
     for family_id, title in corpus.get("family_title_map", {}).items():
         if not title:
             continue
-        title_lower = title.lower()
-        title_tokens = [token for token in tokenize(title) if token not in STOP_WORDS]
-        if title_lower and title_lower in lower_query:
+        title_compare = _compare_content_tokens(title)
+        if contains_compare_phrase(title, query):
             matched.add(family_id)
             continue
-        if title_tokens and set(title_tokens).issubset(query_token_set):
+        if title_compare and title_compare.issubset(query_compare):
             matched.add(family_id)
     return matched
 
@@ -613,7 +798,10 @@ def rerank_thread_hits(
         canonical_bonus = 0.0
         if thread_uid and thread_uid == item.get("canonical_thread_uid"):
             canonical_bonus = 0.75 if pair_focused else 0.25
-        title_phrase_bonus = 0.3 if (item.get("title") or "").lower() in lower_query else 0.0
+        title_text = (item.get("title") or "").lower().strip()
+        title_phrase_bonus = (
+            0.3 if title_text and contains_compare_phrase(title_text, lower_query) else 0.0
+        )
         score = round(
             item.get("score", 0.0)
             + (0.22 * pair_score)
@@ -648,15 +836,32 @@ def rerank_family_hits(
     matched_family_ids: set[str],
 ) -> list[dict[str, Any]]:
     lower_query = query.lower().strip()
+    query_tokens_norm = compare_tokens(query)
     max_base_score = max((item.get("score", 0.0) for item in family_hits), default=0.0)
+    base_matched_bonus = max(2.5, max_base_score * 0.6)
+    has_literal_title_match = bool(lower_query) and any(
+        item.get("family_id") in matched_family_ids
+        and (item.get("title") or "").lower().strip() == lower_query
+        for item in family_hits
+    )
     reranked: list[dict[str, Any]] = []
     for item in family_hits:
         raw_support = lexical_support_for_tokens(raw_query_tokens, item)
         title = (item.get("title") or "").lower().strip()
+        title_tokens_norm = compare_tokens(title)
         matched_bonus = 0.0
         if item.get("family_id") in matched_family_ids:
-            matched_bonus = max(2.5, max_base_score * 0.6)
+            matched_bonus = base_matched_bonus
             if title == lower_query:
+                matched_bonus = max(
+                    matched_bonus + 0.8,
+                    max_base_score + base_matched_bonus + 2.0,
+                )
+            elif (
+                not has_literal_title_match
+                and bool(title_tokens_norm)
+                and title_tokens_norm == query_tokens_norm
+            ):
                 matched_bonus = max(matched_bonus + 0.8, max_base_score + 2.0)
         score = round(item.get("score", 0.0) + matched_bonus + (0.45 * raw_support), 4)
         result = dict(item)
@@ -746,6 +951,7 @@ def search_documents_v4(
         corpus = build_documents(root)
     raw_query_tokens = tokenize(query)
     query_tokens = expand_query_tokens(query, corpus)
+    alias_tokens = exact_alias_label_tokens(query, corpus)
     matched_family_ids = matched_family_ids_for_query(query, corpus)
     pair_focused = mode is None and "pair" in raw_query_tokens
 
@@ -760,13 +966,30 @@ def search_documents_v4(
         corpus["family_docs"],
         limit=max(limit, 6),
         kind_multiplier=family_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
+        alias_tokens=alias_tokens,
     )
     if matched_family_ids:
         hit_family_ids = {h.get("family_id") for h in family_hits if h.get("family_id")}
         for doc in corpus["family_docs"]:
             fid = doc.get("family_id")
             if fid in matched_family_ids and fid not in hit_family_ids:
-                family_hits.append({**doc, "score": 0.0, "diagnostics": {}, "snippet": ""})
+                base_score, base_diag = score_document(
+                    query,
+                    query_tokens,
+                    doc,
+                    raw_query_tokens=raw_query_tokens,
+                    alias_tokens=alias_tokens,
+                )
+                multiplier = family_kind_multiplier.get(doc["kind"], 1.0)
+                family_hits.append(
+                    {
+                        **doc,
+                        "score": round(base_score * multiplier, 4),
+                        "diagnostics": base_diag,
+                        "snippet": extract_snippet(doc.get("text") or "", query_tokens),
+                    }
+                )
                 hit_family_ids.add(fid)
     family_hits = rerank_family_hits(query, raw_query_tokens, family_hits, matched_family_ids)
     top_family_scores: dict[str, float] = {}
@@ -812,6 +1035,8 @@ def search_documents_v4(
         family_context=top_family_scores,
         thread_context=top_thread_context,
         kind_multiplier=thread_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
+        alias_tokens=alias_tokens,
     )
     thread_hits = rerank_thread_hits(
         query,
@@ -841,6 +1066,8 @@ def search_documents_v4(
         family_context=top_family_scores,
         thread_context=top_thread_scores,
         kind_multiplier=pair_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
+        alias_tokens=alias_tokens,
     )
     thread_hits = rerank_thread_hits(
         query,
@@ -879,6 +1106,8 @@ def search_documents_v4(
         family_context=top_family_scores,
         thread_context=top_thread_scores,
         kind_multiplier=ledger_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
+        alias_tokens=alias_tokens,
     )
 
     if mode in {"action", "unresolved", "timeline"}:
@@ -948,6 +1177,7 @@ def determine_answer_state(
         diagnostics.get("coverage", 0.0),
         diagnostics.get("title_boost", 0.0),
         diagnostics.get("text_boost", 0.0),
+        0.6 * diagnostics.get("synonym_coverage", 0.0),
     )
     lexical_signal = max(lexical_signal, lexical_support_for_tokens(raw_query_tokens, top_hit))
     semantic_signal = diagnostics.get("vector_score", 0.0) + diagnostics.get("phrase_boost", 0.0)
