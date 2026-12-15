@@ -396,7 +396,7 @@ def build_documents(root: Path) -> dict[str, Any]:
 
 def expand_query_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
     base_tokens = tokenize(query)
-    base_token_set = set(token for token in base_tokens if token not in STOP_WORDS)
+    base_token_set = {token for token in base_tokens if token not in STOP_WORDS}
     expanded = list(base_tokens)
     lower_query = query.lower()
 
@@ -405,43 +405,42 @@ def expand_query_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
 
     for label, aliases in corpus.get("entity_alias_map", {}).items():
         label_tokens = tokenize(label)
-        alias_text = " ".join(aliases).lower()
-        label_token_overlap = base_token_set & set(
-            token for token in label_tokens if token not in STOP_WORDS
-        )
-        alias_token_overlap = False
+        label_content = {token for token in label_tokens if token not in STOP_WORDS}
+        label_exact = bool(label_content) and label_content.issubset(base_token_set)
+        alias_exact = False
         for alias in aliases:
-            alias_tokens = set(token for token in tokenize(alias) if token not in STOP_WORDS)
-            if base_token_set & alias_tokens:
-                alias_token_overlap = True
+            if not alias:
+                continue
+            alias_content = {token for token in tokenize(alias) if token not in STOP_WORDS}
+            if alias_content and alias_content.issubset(base_token_set):
+                alias_exact = True
                 break
-        if (
-            label.lower() in lower_query
-            or label_token_overlap
-            or alias_text
-            and any(alias.lower() in lower_query for alias in aliases if alias)
-            or alias_token_overlap
-        ):
+        if label_exact or alias_exact:
             expanded.extend(label_tokens)
 
     for family_id, themes in corpus.get("family_theme_map", {}).items():
-        if family_id and any(theme in lower_query for theme in themes):
+        matched_themes = [theme for theme in themes if theme in base_token_set]
+        theme_trigger = len(matched_themes) >= 2 or (len(themes) == 1 and len(matched_themes) == 1)
+        if family_id and theme_trigger:
             expanded.extend(themes[:4])
-            expanded.extend(
-                tokenize(
-                    corpus.get("family_entity_map", {}).get(family_id, [""])[0]
-                    if corpus.get("family_entity_map", {}).get(family_id)
-                    else ""
-                )
-            )
+            entity_list = corpus.get("family_entity_map", {}).get(family_id, [])
+            if entity_list:
+                first_entity_tokens = tokenize(entity_list[0])
+                if len(first_entity_tokens) <= 4:
+                    expanded.extend(first_entity_tokens)
         for document in corpus.get("family_docs", []):
             if document.get("family_id") != family_id:
                 continue
             title = document.get("title", "").lower()
-            if title and title in lower_query:
+            title_content = {token for token in tokenize(title) if token not in STOP_WORDS}
+            if title and (
+                title in lower_query or (title_content and title_content.issubset(base_token_set))
+            ):
                 expanded.extend(themes[:4])
                 for label in corpus.get("family_entity_map", {}).get(family_id, [])[:4]:
-                    expanded.extend(tokenize(label))
+                    label_toks = tokenize(label)
+                    if len(label_toks) <= 4:
+                        expanded.extend(label_toks)
                 break
 
     filtered = [token for token in expanded if token not in STOP_WORDS]
@@ -455,6 +454,7 @@ def score_document(
     *,
     family_context: dict[str, float] | None = None,
     thread_context: dict[str, float] | None = None,
+    raw_query_tokens: list[str] | None = None,
 ) -> tuple[float, dict[str, float]]:
     if not query_tokens:
         return 0.0, {}
@@ -464,16 +464,45 @@ def score_document(
     lower_text = (document.get("text") or "").lower()
     vector_terms = document.get("vector_terms") or {}
 
-    token_hits = sum(1 for token in query_tokens if token in lower_text or token in lower_title)
-    title_hits = sum(1 for token in query_tokens if token in lower_title)
-    text_hits = sum(1 for token in query_tokens if token in lower_text)
-    coverage = token_hits / max(1, len(query_tokens))
-    title_boost = title_hits / max(1, len(query_tokens))
-    text_boost = text_hits / max(1, len(query_tokens))
-    vector_score = sum(vector_terms.get(token, 0.0) for token in query_tokens)
-    phrase_boost = (
-        0.8 if lower_query and (lower_query in lower_title or lower_query in lower_text) else 0.0
+    base_tokens = raw_query_tokens if raw_query_tokens is not None else tokenize(query)
+    raw_content = unique_preserve([token for token in base_tokens if token not in STOP_WORDS])
+    if not raw_content:
+        raw_content = list(query_tokens)
+    raw_set = set(raw_content)
+    expanded_only = [token for token in query_tokens if token not in raw_set]
+
+    raw_size = max(1, len(raw_content))
+    token_hits = sum(1 for token in raw_content if token in lower_text or token in lower_title)
+    title_hits = sum(1 for token in raw_content if token in lower_title)
+    text_hits = sum(1 for token in raw_content if token in lower_text)
+    coverage = token_hits / raw_size
+    title_boost = title_hits / raw_size
+    text_boost = text_hits / raw_size
+    raw_vector_score = sum(vector_terms.get(token, 0.0) for token in raw_content) / raw_size
+
+    expanded_coverage = 0.0
+    expanded_vector_score = 0.0
+    if expanded_only:
+        exp_size = len(expanded_only)
+        exp_hits = sum(1 for token in expanded_only if token in lower_text or token in lower_title)
+        expanded_coverage = exp_hits / exp_size
+        expanded_vector_score = (
+            sum(vector_terms.get(token, 0.0) for token in expanded_only) / exp_size
+        )
+
+    vector_score = raw_vector_score + (0.25 * expanded_vector_score)
+    normalized_query = " ".join(tokenize(lower_query))
+    normalized_title = " ".join(tokenize(lower_title))
+    normalized_text = " ".join(tokenize(lower_text))
+    phrase_hit = bool(lower_query) and (
+        lower_query in lower_title
+        or lower_query in lower_text
+        or (
+            bool(normalized_query)
+            and (normalized_query in normalized_title or normalized_query in normalized_text)
+        )
     )
+    phrase_boost = 0.8 if phrase_hit else 0.0
 
     family_prior = 0.0
     for family_id in document.get("family_ids", []):
@@ -486,6 +515,7 @@ def score_document(
         and document.get("thread_uid") == document.get("canonical_thread_uid")
         and (
             coverage > 0
+            or expanded_coverage > 0
             or vector_score > 0
             or phrase_boost > 0
             or family_prior > 0
@@ -499,6 +529,7 @@ def score_document(
         "title_boost": round(title_boost, 4),
         "text_boost": round(text_boost, 4),
         "vector_score": round(vector_score, 4),
+        "expanded_coverage": round(expanded_coverage, 4),
         "phrase_boost": round(phrase_boost, 4),
         "family_prior": round(family_prior, 4),
         "thread_prior": round(thread_prior, 4),
@@ -508,7 +539,9 @@ def score_document(
         (1.6 * coverage)
         + (0.9 * title_boost)
         + (0.35 * text_boost)
-        + (0.6 * vector_score)
+        + (0.9 * raw_vector_score)
+        + (0.25 * expanded_coverage)
+        + (0.2 * expanded_vector_score)
         + phrase_boost
         + (0.3 * family_prior)
         + (0.25 * thread_prior)
@@ -526,6 +559,7 @@ def rank_documents(
     family_context: dict[str, float] | None = None,
     thread_context: dict[str, float] | None = None,
     kind_multiplier: dict[str, float] | None = None,
+    raw_query_tokens: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for document in documents:
@@ -535,6 +569,7 @@ def rank_documents(
             document,
             family_context=family_context,
             thread_context=thread_context,
+            raw_query_tokens=raw_query_tokens,
         )
         multiplier = (kind_multiplier or {}).get(document["kind"], 1.0)
         score = round(score * multiplier, 4)
@@ -613,7 +648,17 @@ def rerank_thread_hits(
         canonical_bonus = 0.0
         if thread_uid and thread_uid == item.get("canonical_thread_uid"):
             canonical_bonus = 0.75 if pair_focused else 0.25
-        title_phrase_bonus = 0.3 if (item.get("title") or "").lower() in lower_query else 0.0
+        title_text = (item.get("title") or "").lower().strip()
+        title_tokens = tokenize(title_text)
+        title_phrase_bonus = (
+            0.3
+            if title_text
+            and (
+                title_text in lower_query
+                or (bool(title_tokens) and title_tokens == raw_query_tokens)
+            )
+            else 0.0
+        )
         score = round(
             item.get("score", 0.0)
             + (0.22 * pair_score)
@@ -648,15 +693,19 @@ def rerank_family_hits(
     matched_family_ids: set[str],
 ) -> list[dict[str, Any]]:
     lower_query = query.lower().strip()
+    query_tokens_norm = tokenize(query)
     max_base_score = max((item.get("score", 0.0) for item in family_hits), default=0.0)
     reranked: list[dict[str, Any]] = []
     for item in family_hits:
         raw_support = lexical_support_for_tokens(raw_query_tokens, item)
         title = (item.get("title") or "").lower().strip()
+        title_tokens_norm = tokenize(title)
         matched_bonus = 0.0
         if item.get("family_id") in matched_family_ids:
             matched_bonus = max(2.5, max_base_score * 0.6)
-            if title == lower_query:
+            if title == lower_query or (
+                bool(title_tokens_norm) and title_tokens_norm == query_tokens_norm
+            ):
                 matched_bonus = max(matched_bonus + 0.8, max_base_score + 2.0)
         score = round(item.get("score", 0.0) + matched_bonus + (0.45 * raw_support), 4)
         result = dict(item)
@@ -760,13 +809,28 @@ def search_documents_v4(
         corpus["family_docs"],
         limit=max(limit, 6),
         kind_multiplier=family_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
     )
     if matched_family_ids:
         hit_family_ids = {h.get("family_id") for h in family_hits if h.get("family_id")}
         for doc in corpus["family_docs"]:
             fid = doc.get("family_id")
             if fid in matched_family_ids and fid not in hit_family_ids:
-                family_hits.append({**doc, "score": 0.0, "diagnostics": {}, "snippet": ""})
+                base_score, base_diag = score_document(
+                    query,
+                    query_tokens,
+                    doc,
+                    raw_query_tokens=raw_query_tokens,
+                )
+                multiplier = family_kind_multiplier.get(doc["kind"], 1.0)
+                family_hits.append(
+                    {
+                        **doc,
+                        "score": round(base_score * multiplier, 4),
+                        "diagnostics": base_diag,
+                        "snippet": extract_snippet(doc.get("text") or "", query_tokens),
+                    }
+                )
                 hit_family_ids.add(fid)
     family_hits = rerank_family_hits(query, raw_query_tokens, family_hits, matched_family_ids)
     top_family_scores: dict[str, float] = {}
@@ -812,6 +876,7 @@ def search_documents_v4(
         family_context=top_family_scores,
         thread_context=top_thread_context,
         kind_multiplier=thread_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
     )
     thread_hits = rerank_thread_hits(
         query,
@@ -841,6 +906,7 @@ def search_documents_v4(
         family_context=top_family_scores,
         thread_context=top_thread_scores,
         kind_multiplier=pair_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
     )
     thread_hits = rerank_thread_hits(
         query,
@@ -879,6 +945,7 @@ def search_documents_v4(
         family_context=top_family_scores,
         thread_context=top_thread_scores,
         kind_multiplier=ledger_kind_multiplier,
+        raw_query_tokens=raw_query_tokens,
     )
 
     if mode in {"action", "unresolved", "timeline"}:

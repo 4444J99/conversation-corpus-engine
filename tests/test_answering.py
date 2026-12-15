@@ -421,5 +421,223 @@ def test_render_and_save_answer_dossier_write_expected_artifacts(tmp_path: Path)
     assert saved_markdown.startswith("# Answer Dossier")
 
 
+def test_expand_query_tokens_does_not_explode_on_single_word_overlap(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(corpus_dir / "threads-index.json", [])
+    _write_json(corpus_dir / "semantic-v3-index.json", {"threads": []})
+    _write_json(corpus_dir / "pairs-index.json", [])
+    _write_json(corpus_dir / "doctrine-briefs.json", [])
+    _write_json(
+        corpus_dir / "family-dossiers.json",
+        [
+            {
+                "family_id": "family-noise-1",
+                "canonical_title": "How to record every video clip with headless ffmpeg",
+                "canonical_thread_uid": "thread-noise-1",
+                "stable_themes": ["use", "video", "ffmpeg", "clips"],
+                "key_entities": [
+                    {
+                        "canonical_label": "How to record every video clip with headless ffmpeg",
+                        "entity_type": "document",
+                    }
+                ],
+                "vector_terms": {"video": 1.0, "ffmpeg": 1.0, "clips": 1.0},
+            }
+        ],
+    )
+    _write_json(
+        corpus_dir / "canonical-entities.json",
+        [
+            {
+                "canonical_entity_id": "entity-record",
+                "canonical_label": "Record",
+                "entity_type": "concept",
+                "aliases": ["How to record every video clip with headless ffmpeg"],
+            },
+            {
+                "canonical_entity_id": "entity-doc-noise",
+                "canonical_label": "How to record every video clip with headless ffmpeg",
+                "entity_type": "document",
+                "aliases": ["How to record every video clip with headless ffmpeg"],
+            },
+        ],
+    )
+    _write_json(corpus_dir / "entity-aliases.json", [])
+
+    corpus = build_documents(tmp_path)
+    expanded = expand_query_tokens(
+        "OpenCode archive refuses unless every native prompt and reply is in the published record",
+        corpus,
+    )
+
+    assert "ffmpeg" not in expanded
+    assert "video" not in expanded
+    assert "clips" not in expanded
+
+
+def test_search_ranks_direct_match_and_punctuation_title_first(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+
+    docs = [
+        (
+            "target",
+            "Can a library record marked full hold only the OpenCode prompt?",
+            "OpenCode archive refuses unless every native prompt and reply is in the published record.",
+            ["opencode", "library", "record", "prompt", "reply", "archive", "published"],
+            {"opencode": 1.0, "record": 0.9, "prompt": 0.9, "reply": 0.8},
+        ),
+    ]
+    for i in range(10):
+        docs.append(
+            (
+                f"distractor-{i}",
+                f"How to record video clip {i} with shared archive terms",
+                f"Shared corpus distractor {i} about video clips, docker, ffmpeg, and unrelated logs.",
+                ["record", "video", "clips", "docker", "ffmpeg", "shared"],
+                {
+                    "video": 1.0,
+                    "clips": 1.0,
+                    "docker": 1.0,
+                    "ffmpeg": 1.0,
+                    "shared": 1.0,
+                    "logs": 1.0,
+                },
+            )
+        )
+
+    _write_json(
+        corpus_dir / "threads-index.json",
+        [
+            {
+                "thread_uid": f"thread-{slug}",
+                "title_normalized": title,
+                "semantic_summary": body,
+                "semantic_v3_themes": themes,
+                "semantic_v3_entities": [title],
+                "family_ids": [f"family-{slug}"],
+                "vector_terms": vec,
+            }
+            for slug, title, body, themes, vec in docs
+        ],
+    )
+    _write_json(
+        corpus_dir / "semantic-v3-index.json",
+        {
+            "threads": [
+                {
+                    "thread_uid": f"thread-{slug}",
+                    "title": title,
+                    "summary": body,
+                    "search_text": f"{title} {body}",
+                    "family_ids": [f"family-{slug}"],
+                    "vector_terms": vec,
+                }
+                for slug, title, body, themes, vec in docs
+            ]
+        },
+    )
+    _write_json(
+        corpus_dir / "pairs-index.json",
+        [
+            {
+                "pair_id": f"pair-{slug}-001",
+                "thread_uid": f"thread-{slug}",
+                "title": title,
+                "summary": body,
+                "search_text": f"{title} {body}",
+                "family_ids": [f"family-{slug}"],
+                "vector_terms": vec,
+            }
+            for slug, title, body, themes, vec in docs
+        ],
+    )
+    _write_json(
+        corpus_dir / "doctrine-briefs.json",
+        [
+            {
+                "family_id": f"family-{slug}",
+                "canonical_title": title,
+                "canonical_thread_uid": f"thread-{slug}",
+                "member_count": 1,
+                "stable_themes": themes,
+                "brief_text": body,
+                "search_text": f"{title} {body}",
+                "vector_terms": vec,
+            }
+            for slug, title, body, themes, vec in docs
+        ],
+    )
+    _write_json(
+        corpus_dir / "family-dossiers.json",
+        [
+            {
+                "family_id": f"family-{slug}",
+                "canonical_title": title,
+                "canonical_thread_uid": f"thread-{slug}",
+                "member_count": 1,
+                "stable_themes": themes,
+                "doctrine_summary": body,
+                "search_text": f"{title} {body}",
+                "key_entities": [{"canonical_label": title, "entity_type": "document"}],
+                "vector_terms": vec,
+            }
+            for slug, title, body, themes, vec in docs
+        ],
+    )
+    _write_json(
+        corpus_dir / "canonical-entities.json",
+        [
+            {
+                "canonical_entity_id": f"entity-{slug}",
+                "canonical_label": title,
+                "entity_type": "document",
+                "aliases": [title],
+            }
+            for slug, title, body, themes, vec in docs
+        ],
+    )
+    _write_json(corpus_dir / "entity-aliases.json", [])
+
+    q_sentence = (
+        "OpenCode archive refuses unless every native prompt and reply is in the published record"
+    )
+    res_sentence = search_documents_v4(tmp_path, q_sentence, limit=3)
+    assert res_sentence["family_hits"][0]["family_id"] == "family-target"
+    assert res_sentence["hits"][0]["thread_uid"] == "thread-target"
+
+    q_title_no_punct = "Can a library record marked full hold only the OpenCode prompt"
+    res_title = search_documents_v4(tmp_path, q_title_no_punct, limit=1)
+    assert res_title["family_hits"][0]["family_id"] == "family-target"
+    assert res_title["hits"][0]["thread_uid"] == "thread-target"
+
+
+def test_rerank_family_hits_treats_punctuation_stripped_title_as_exact() -> None:
+    hits = [
+        {
+            "family_id": "family-other",
+            "title": "Unrelated High Score Note",
+            "text": "high score",
+            "score": 13.8,
+            "diagnostics": {},
+            "kind": "family_brief",
+            "doc_id": "brief:other",
+        },
+        {
+            "family_id": "family-question",
+            "title": "Can a library record marked full hold only the OpenCode prompt?",
+            "text": "OpenCode prompt",
+            "score": 0.0,
+            "diagnostics": {},
+            "kind": "family_brief",
+            "doc_id": "brief:question",
+        },
+    ]
+    query = "Can a library record marked full hold only the OpenCode prompt"
+    reranked = rerank_family_hits(query, tokenize(query), hits, {"family-question"})
+    assert reranked[0]["family_id"] == "family-question"
+
+
 if __name__ == "__main__":
     unittest.main()
