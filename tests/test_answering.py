@@ -13,6 +13,7 @@ from conversation_corpus_engine.answering import (
     render_answer_text,
     rerank_family_hits,
     save_answer_dossier,
+    score_document,
     search_documents_v4,
     tokenize,
 )
@@ -637,6 +638,194 @@ def test_rerank_family_hits_treats_punctuation_stripped_title_as_exact() -> None
     query = "Can a library record marked full hold only the OpenCode prompt"
     reranked = rerank_family_hits(query, tokenize(query), hits, {"family-question"})
     assert reranked[0]["family_id"] == "family-question"
+
+
+def _write_version_corpus(
+    root: Path, families: list[tuple[str, str, str, dict[str, float]]]
+) -> None:
+    corpus_dir = root / "corpus"
+    _write_json(
+        corpus_dir / "threads-index.json",
+        [
+            {
+                "thread_uid": f"thread-{slug}",
+                "title_normalized": title,
+                "semantic_summary": text,
+                "semantic_v3_themes": [],
+                "semantic_v3_entities": [],
+                "family_ids": [f"family-{slug}"],
+                "vector_terms": vector,
+            }
+            for slug, title, text, vector in families
+        ],
+    )
+    _write_json(
+        corpus_dir / "semantic-v3-index.json",
+        {
+            "threads": [
+                {
+                    "thread_uid": f"thread-{slug}",
+                    "title": title,
+                    "summary": text,
+                    "search_text": f"{title} {text}",
+                    "family_ids": [f"family-{slug}"],
+                    "vector_terms": vector,
+                }
+                for slug, title, text, vector in families
+            ]
+        },
+    )
+    _write_json(corpus_dir / "pairs-index.json", [])
+    _write_json(
+        corpus_dir / "doctrine-briefs.json",
+        [
+            {
+                "family_id": f"family-{slug}",
+                "canonical_title": title,
+                "canonical_thread_uid": f"thread-{slug}",
+                "stable_themes": [],
+                "brief_text": text,
+                "search_text": f"{title} {text}",
+                "vector_terms": vector,
+            }
+            for slug, title, text, vector in families
+        ],
+    )
+    _write_json(
+        corpus_dir / "family-dossiers.json",
+        [
+            {
+                "family_id": f"family-{slug}",
+                "canonical_title": title,
+                "canonical_thread_uid": f"thread-{slug}",
+                "stable_themes": [],
+                "doctrine_summary": text,
+                "search_text": f"{title} {text}",
+                "key_entities": [],
+                "vector_terms": vector,
+            }
+            for slug, title, text, vector in families
+        ],
+    )
+    _write_json(corpus_dir / "canonical-entities.json", [])
+    _write_json(corpus_dir / "entity-aliases.json", [])
+
+
+def test_exact_title_bonus_keeps_single_character_versions(tmp_path: Path) -> None:
+    _write_version_corpus(
+        tmp_path,
+        [
+            ("p2", "Python 2", "python", {"python": 1.0}),
+            ("p3", "Python 3", "", {}),
+        ],
+    )
+    result = search_documents_v4(tmp_path, "Python 3", mode="family_brief", limit=1)
+    assert result["family_hits"][0]["title"] == "Python 3"
+
+    _write_version_corpus(
+        tmp_path,
+        [
+            ("r1", "Release 1", "release", {"release": 1.0}),
+            ("r2", "Release 2", "", {}),
+        ],
+    )
+    result = search_documents_v4(tmp_path, "Release 2", mode="family_brief", limit=1)
+    assert result["family_hits"][0]["title"] == "Release 2"
+
+
+def test_normalized_phrase_boost_keeps_single_character_versions() -> None:
+    other_version = {
+        "kind": "family_brief",
+        "doc_id": "brief:p2",
+        "title": "Python 2 notes",
+        "text": "python 2 release",
+        "family_ids": [],
+        "vector_terms": {},
+    }
+    _, diagnostics = score_document("Python 3", tokenize("Python 3"), other_version)
+    assert diagnostics["phrase_boost"] == 0.0
+
+    punctuated = dict(other_version, title="Archive notes", text="body")
+    _, diagnostics = score_document("archive, notes", tokenize("archive, notes"), punctuated)
+    assert diagnostics["phrase_boost"] == 0.8
+
+
+def _write_alias_corpus(root: Path) -> None:
+    corpus_dir = root / "corpus"
+    _write_json(
+        corpus_dir / "threads-index.json",
+        [
+            {
+                "thread_uid": "thread-k",
+                "title_normalized": "Kubernetes cluster upgrades",
+                "semantic_summary": "Kubernetes cluster upgrades are planned quarterly.",
+                "semantic_v3_themes": ["cluster", "upgrades"],
+                "semantic_v3_entities": ["Kubernetes"],
+                "family_ids": ["family-k"],
+            }
+        ],
+    )
+    _write_json(
+        corpus_dir / "semantic-v3-index.json",
+        {
+            "threads": [
+                {
+                    "thread_uid": "thread-k",
+                    "title": "Kubernetes cluster upgrades",
+                    "summary": "Kubernetes cluster upgrades",
+                    "search_text": "Kubernetes cluster upgrades are planned quarterly.",
+                    "family_ids": ["family-k"],
+                }
+            ]
+        },
+    )
+    _write_json(corpus_dir / "pairs-index.json", [])
+    _write_json(
+        corpus_dir / "doctrine-briefs.json",
+        [
+            {
+                "family_id": "family-k",
+                "canonical_title": "Kubernetes operations",
+                "canonical_thread_uid": "thread-k",
+                "stable_themes": ["cluster", "upgrades"],
+                "brief_text": "Kubernetes operations cover cluster upgrades.",
+            }
+        ],
+    )
+    _write_json(
+        corpus_dir / "family-dossiers.json",
+        [
+            {
+                "family_id": "family-k",
+                "canonical_title": "Kubernetes operations",
+                "canonical_thread_uid": "thread-k",
+                "stable_themes": ["cluster", "upgrades"],
+                "doctrine_summary": "Kubernetes operations cover cluster upgrades.",
+                "key_entities": [{"canonical_label": "Kubernetes", "entity_type": "tool"}],
+            }
+        ],
+    )
+    _write_json(
+        corpus_dir / "canonical-entities.json",
+        [
+            {
+                "canonical_entity_id": "entity-k",
+                "canonical_label": "Kubernetes",
+                "entity_type": "tool",
+                "aliases": ["k8s"],
+            }
+        ],
+    )
+    _write_json(corpus_dir / "entity-aliases.json", [])
+
+
+def test_exact_alias_query_keeps_grounded_answer_support(tmp_path: Path) -> None:
+    _write_alias_corpus(tmp_path)
+    retrieval = search_documents_v4(tmp_path, "k8s", limit=3)
+    answer = build_answer("k8s", retrieval)
+    assert answer["answer_state"] == "grounded"
+    assert answer["citations"]
+    assert retrieval["hits"][0]["diagnostics"]["coverage"] > 0
 
 
 if __name__ == "__main__":
