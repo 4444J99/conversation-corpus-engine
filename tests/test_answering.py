@@ -1079,5 +1079,43 @@ def test_bounded_literal_fast_path_caps_attempts_and_falls_back() -> None:
     assert contains_compare_phrase(needle, f"{long_run} {needle}")
 
 
+def _seed_single_action_corpus(root: Path, action_key: str, title: str) -> Path:
+    _seed_answer_corpus(root)
+    corpus_dir = root / "corpus"
+    ledger = json.loads((corpus_dir / "action-ledger.json").read_text(encoding="utf-8"))
+    ledger[0].update(
+        {
+            "action_key": action_key,
+            "canonical_action": title,
+            "vector_terms": {},
+            "family_ids": [],
+            "thread_uids": [],
+        }
+    )
+    _write_json(corpus_dir / "action-ledger.json", ledger)
+    for name in ("family-dossiers.json", "doctrine-briefs.json"):
+        _write_json(corpus_dir / name, [])
+    return root
+
+
+def test_curated_synonyms_match_at_token_boundaries_in_action_mode(tmp_path: Path) -> None:
+    # "same" (a curated synonym of "duplicate") inside "sesame" is not synonym support.
+    sesame = _seed_single_action_corpus(tmp_path / "sesame", "sesame", "Harvest sesame seeds")
+    retrieval = search_documents_v4(sesame, "duplicate", mode="action")
+    assert all(hit["diagnostics"]["synonym_coverage"] == 0.0 for hit in retrieval["hits"])
+    answer = build_answer("duplicate", retrieval, mode="action")
+    assert answer["answer_state"] == "abstain"
+    assert answer["citations"] == []
+
+    # Standalone curated synonyms still count as support.
+    for key, title in (("merge", "Merge records"), ("same", "Same as before")):
+        root = _seed_single_action_corpus(tmp_path / key, key, title)
+        standalone = search_documents_v4(root, "duplicate", mode="action")
+        assert standalone["hits"][0]["diagnostics"]["synonym_coverage"] == 1.0
+        standalone_answer = build_answer("duplicate", standalone, mode="action")
+        assert standalone_answer["answer_state"] == "grounded"
+        assert f"action:{key}" in standalone_answer["citations"]
+
+
 if __name__ == "__main__":
     unittest.main()

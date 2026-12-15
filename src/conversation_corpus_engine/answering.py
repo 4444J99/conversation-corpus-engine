@@ -589,22 +589,30 @@ def score_document(
     synonym_text_boost = 0.0
     synonym_vector_score = 0.0
     if synonym_groups:
+        # Curated synonyms count only as whole compare tokens, so "same" inside
+        # "sesame" is not synonym support while standalone "Merge records" is.
+        title_compare_tokens = set(compare_tokens(lower_title))
+        text_compare_tokens = set(compare_tokens(lower_text))
+
+        def _syn_in(syns: list[str], tokens: set[str]) -> bool:
+            return any(set(compare_tokens(s)) <= tokens and compare_tokens(s) for s in syns)
+
         syn_any_hits = sum(
             1
             for token, syns in synonym_groups
             if token not in lower_title
             and token not in lower_text
-            and any(s in lower_title or s in lower_text for s in syns)
+            and (_syn_in(syns, title_compare_tokens) or _syn_in(syns, text_compare_tokens))
         )
         syn_title_hits = sum(
             1
             for token, syns in synonym_groups
-            if token not in lower_title and any(s in lower_title for s in syns)
+            if token not in lower_title and _syn_in(syns, title_compare_tokens)
         )
         syn_text_hits = sum(
             1
             for token, syns in synonym_groups
-            if token not in lower_text and any(s in lower_text for s in syns)
+            if token not in lower_text and _syn_in(syns, text_compare_tokens)
         )
         syn_vec_sum = sum(
             max((vector_terms.get(s, 0.0) for s in syns), default=0.0)
