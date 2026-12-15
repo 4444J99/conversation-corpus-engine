@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -8,7 +10,7 @@ from conversation_corpus_engine.library_jules import read_jules
 
 
 @pytest.fixture
-def jules_session(tmp_path):
+def jules_session(tmp_path: Path) -> Path:
     folder = tmp_path / "sessions" / "123"
     folder.mkdir(parents=True)
     (folder / "summary.md").touch()
@@ -36,8 +38,10 @@ def jules_session(tmp_path):
     return folder
 
 
-def test_cli_reads_contents_and_resumes_from_native_identity(tmp_path, jules_session, capsys):
-    def run(*options):
+def test_cli_reads_contents_and_resumes_from_native_identity(
+    tmp_path: Path, jules_session: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def run(*options: str) -> dict[str, Any]:
         args = build_parser().parse_args(
             ["library", "read-jules", "123", "--export-root", str(tmp_path), *options]
         )
@@ -71,7 +75,9 @@ def test_cli_reads_contents_and_resumes_from_native_identity(tmp_path, jules_ses
         read_jules(tmp_path, "123", passage=key, digest="stale")
 
 
-def test_reader_rejects_incomplete_or_misdirected_source(tmp_path, jules_session):
+def test_reader_rejects_incomplete_or_misdirected_source(
+    tmp_path: Path, jules_session: Path
+) -> None:
     with pytest.raises(ValueError, match="ASCII digits"):
         read_jules(tmp_path, "../123")
     with pytest.raises(ValueError, match="limit from 1 to 100"):
@@ -93,7 +99,7 @@ def test_reader_rejects_incomplete_or_misdirected_source(tmp_path, jules_session
         read_jules(tmp_path, "123")
 
 
-def test_reader_refuses_ambiguous_activity_identity(tmp_path, jules_session):
+def test_reader_refuses_ambiguous_activity_identity(tmp_path: Path, jules_session: Path) -> None:
     activities = jules_session / "activities.json"
     rows = json.loads(activities.read_text())
     activities.write_text(json.dumps([*rows, rows[0]]))
