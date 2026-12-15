@@ -8,6 +8,7 @@ from typing import Any
 from conversation_corpus_engine.answering import (
     build_answer,
     build_documents,
+    exact_alias_label_tokens,
     expand_query_tokens,
     render_answer_markdown,
     render_answer_text,
@@ -749,8 +750,16 @@ def test_normalized_phrase_boost_keeps_single_character_versions() -> None:
     _, diagnostics = score_document("archive, notes", tokenize("archive, notes"), punctuated)
     assert diagnostics["phrase_boost"] == 0.8
 
+    prefix_numeral = dict(other_version, title="Python 30 notes", text="python 30 release")
+    _, diagnostics = score_document("Python 3", tokenize("Python 3"), prefix_numeral)
+    assert diagnostics["phrase_boost"] == 0.0
 
-def _write_alias_corpus(root: Path) -> None:
+    matching_version = dict(other_version, title="Python 3 notes", text="python 3 release")
+    _, diagnostics = score_document("Python 3", tokenize("Python 3"), matching_version)
+    assert diagnostics["phrase_boost"] == 0.8
+
+
+def _write_alias_corpus(root: Path, aliases: list[str] | None = None) -> None:
     corpus_dir = root / "corpus"
     _write_json(
         corpus_dir / "threads-index.json",
@@ -812,7 +821,7 @@ def _write_alias_corpus(root: Path) -> None:
                 "canonical_entity_id": "entity-k",
                 "canonical_label": "Kubernetes",
                 "entity_type": "tool",
-                "aliases": ["k8s"],
+                "aliases": aliases if aliases is not None else ["k8s"],
             }
         ],
     )
@@ -826,6 +835,26 @@ def test_exact_alias_query_keeps_grounded_answer_support(tmp_path: Path) -> None
     assert answer["answer_state"] == "grounded"
     assert answer["citations"]
     assert retrieval["hits"][0]["diagnostics"]["coverage"] > 0
+
+
+def test_exact_alias_distinguishes_version_identifiers(tmp_path: Path) -> None:
+    _write_alias_corpus(tmp_path, aliases=["Release 2", "k8s"])
+    corpus = build_documents(tmp_path)
+
+    assert exact_alias_label_tokens("Release 2", corpus) == ["kubernetes"]
+    assert exact_alias_label_tokens("Release 3", corpus) == []
+    assert exact_alias_label_tokens("Release 3 and chapter 2", corpus) == []
+    assert exact_alias_label_tokens("k8s", corpus) == ["kubernetes"]
+
+    r2 = search_documents_v4(tmp_path, "Release 2", limit=3)
+    assert build_answer("Release 2", r2)["answer_state"] == "grounded"
+
+    r3 = search_documents_v4(tmp_path, "Release 3", limit=3)
+    assert build_answer("Release 3", r3)["answer_state"] != "grounded"
+    assert r3["hits"] == []
+
+    k8s = search_documents_v4(tmp_path, "k8s", limit=3)
+    assert build_answer("k8s", k8s)["answer_state"] == "grounded"
 
 
 if __name__ == "__main__":

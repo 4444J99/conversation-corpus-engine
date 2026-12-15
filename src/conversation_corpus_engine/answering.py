@@ -90,6 +90,24 @@ def normalized_compare_text(text: str) -> str:
     return " ".join(compare_tokens(text))
 
 
+def _compare_content_tokens(text: str) -> set[str]:
+    return {token for token in compare_tokens(text) if token not in STOP_WORDS}
+
+
+def contains_compare_phrase(needle: str, haystack: str) -> bool:
+    """Match a punctuation-normalized phrase at exact compare-token boundaries."""
+    norm_needle = normalized_compare_text(needle)
+    if not norm_needle:
+        return False
+    lower_haystack = (haystack or "").lower()
+    if not lower_haystack:
+        return False
+    if not all(token in lower_haystack for token in norm_needle.split()):
+        return False
+    norm_haystack = normalized_compare_text(lower_haystack)
+    return bool(norm_haystack) and f" {norm_needle} " in f" {norm_haystack} "
+
+
 def unique_preserve(values: list[str]) -> list[str]:
     seen: set[str] = set()
     ordered: list[str] = []
@@ -410,19 +428,16 @@ def build_documents(root: Path) -> dict[str, Any]:
 
 
 def exact_alias_label_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
-    """Canonical label tokens of entities whose label or alias the query matches exactly."""
-    base_token_set = {token for token in tokenize(query) if token not in STOP_WORDS}
+    """Canonical label tokens of entities whose label or alias the query matches at token boundaries."""
     labels: list[str] = []
     for label, aliases in corpus.get("entity_alias_map", {}).items():
         label_tokens = tokenize(label)
-        label_content = {token for token in label_tokens if token not in STOP_WORDS}
-        label_exact = bool(label_content) and label_content.issubset(base_token_set)
+        label_exact = bool(label_tokens) and contains_compare_phrase(label, query)
         alias_exact = False
         for alias in aliases:
-            if not alias:
+            if not alias or not _compare_content_tokens(alias):
                 continue
-            alias_content = {token for token in tokenize(alias) if token not in STOP_WORDS}
-            if alias_content and alias_content.issubset(base_token_set):
+            if contains_compare_phrase(alias, query):
                 alias_exact = True
                 break
         if label_exact or alias_exact:
@@ -433,6 +448,7 @@ def exact_alias_label_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
 def expand_query_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
     base_tokens = tokenize(query)
     base_token_set = {token for token in base_tokens if token not in STOP_WORDS}
+    query_compare = _compare_content_tokens(query)
     expanded = list(base_tokens)
     lower_query = query.lower()
 
@@ -455,9 +471,10 @@ def expand_query_tokens(query: str, corpus: dict[str, Any]) -> list[str]:
             if document.get("family_id") != family_id:
                 continue
             title = document.get("title", "").lower()
-            title_content = {token for token in tokenize(title) if token not in STOP_WORDS}
+            title_compare = _compare_content_tokens(title)
             if title and (
-                title in lower_query or (title_content and title_content.issubset(base_token_set))
+                contains_compare_phrase(title, lower_query)
+                or (title_compare and title_compare.issubset(query_compare))
             ):
                 expanded.extend(themes[:4])
                 for label in corpus.get("family_entity_map", {}).get(family_id, [])[:4]:
@@ -523,15 +540,12 @@ def score_document(
         )
 
     vector_score = raw_vector_score + (0.25 * expanded_vector_score)
-    # Verbatim phrase checks are cheap; only normalize (and cache) when they miss,
-    # so large markdown bodies are not re-tokenized on every scoring call.
-    phrase_hit = bool(lower_query) and (lower_query in lower_title or lower_query in lower_text)
-    if lower_query and not phrase_hit:
-        normalized_query = normalized_compare_text(lower_query)
-        phrase_hit = bool(normalized_query) and (
-            normalized_query in normalized_compare_text(lower_title)
-            or normalized_query in normalized_compare_text(lower_text)
-        )
+    # Match query phrases at compare-token boundaries so numeral/identifier prefixes
+    # such as "Python 3" do not match "Python 30 notes".
+    phrase_hit = bool(lower_query) and (
+        contains_compare_phrase(lower_query, lower_title)
+        or contains_compare_phrase(lower_query, lower_text)
+    )
     phrase_boost = 0.8 if phrase_hit else 0.0
 
     family_prior = 0.0
@@ -632,18 +646,16 @@ def lexical_support_for_tokens(tokens: list[str], document: dict[str, Any] | Non
 
 
 def matched_family_ids_for_query(query: str, corpus: dict[str, Any]) -> set[str]:
-    lower_query = query.lower()
-    query_token_set = set(token for token in tokenize(query) if token not in STOP_WORDS)
+    query_compare = _compare_content_tokens(query)
     matched: set[str] = set()
     for family_id, title in corpus.get("family_title_map", {}).items():
         if not title:
             continue
-        title_lower = title.lower()
-        title_tokens = [token for token in tokenize(title) if token not in STOP_WORDS]
-        if title_lower and title_lower in lower_query:
+        title_compare = _compare_content_tokens(title)
+        if contains_compare_phrase(title, query):
             matched.add(family_id)
             continue
-        if title_tokens and set(title_tokens).issubset(query_token_set):
+        if title_compare and title_compare.issubset(query_compare):
             matched.add(family_id)
     return matched
 
@@ -681,15 +693,8 @@ def rerank_thread_hits(
         if thread_uid and thread_uid == item.get("canonical_thread_uid"):
             canonical_bonus = 0.75 if pair_focused else 0.25
         title_text = (item.get("title") or "").lower().strip()
-        title_tokens = compare_tokens(title_text)
         title_phrase_bonus = (
-            0.3
-            if title_text
-            and (
-                title_text in lower_query
-                or (bool(title_tokens) and title_tokens == compare_tokens(query))
-            )
-            else 0.0
+            0.3 if title_text and contains_compare_phrase(title_text, lower_query) else 0.0
         )
         score = round(
             item.get("score", 0.0)
