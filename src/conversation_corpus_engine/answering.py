@@ -77,8 +77,11 @@ def tokenize(text: str) -> list[str]:
 
 
 # Title/phrase comparison keeps single-character identifiers (e.g. "Python 3" vs
-# "Python 2"), which the retrieval tokenizer drops, while still ignoring punctuation.
-COMPARE_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+# "Python 2") and identifier-significant symbols (e.g. "C++" vs "C#"), which the
+# retrieval tokenizer drops, while still ignoring ordinary punctuation.
+COMPARE_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+#-]*")
+_COMPARE_TOKEN_CHAR_SET = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_+#-")
+_NORMALIZED_COMPARE_CACHE_MAX_LEN = 512
 
 
 def compare_tokens(text: str) -> list[str]:
@@ -86,12 +89,37 @@ def compare_tokens(text: str) -> list[str]:
 
 
 @lru_cache(maxsize=4096)
+def _normalized_compare_text_cached(text: str) -> str:
+    return " ".join(compare_tokens(text))
+
+
 def normalized_compare_text(text: str) -> str:
+    if not text:
+        return ""
+    if len(text) <= _NORMALIZED_COMPARE_CACHE_MAX_LEN:
+        return _normalized_compare_text_cached(text)
     return " ".join(compare_tokens(text))
 
 
 def _compare_content_tokens(text: str) -> set[str]:
     return {token for token in compare_tokens(text) if token not in STOP_WORDS}
+
+
+def _contains_bounded_literal(norm_needle: str, lower_haystack: str) -> bool:
+    """Fast path: match literal needle occurrences bounded by non-token characters."""
+    needle_len = len(norm_needle)
+    haystack_len = len(lower_haystack)
+    start = 0
+    while True:
+        idx = lower_haystack.find(norm_needle, start)
+        if idx < 0:
+            return False
+        end = idx + needle_len
+        left_ok = idx == 0 or lower_haystack[idx - 1] not in _COMPARE_TOKEN_CHAR_SET
+        right_ok = end == haystack_len or lower_haystack[end] not in _COMPARE_TOKEN_CHAR_SET
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
 
 
 def contains_compare_phrase(needle: str, haystack: str) -> bool:
@@ -102,6 +130,8 @@ def contains_compare_phrase(needle: str, haystack: str) -> bool:
     lower_haystack = (haystack or "").lower()
     if not lower_haystack:
         return False
+    if _contains_bounded_literal(norm_needle, lower_haystack):
+        return True
     if not all(token in lower_haystack for token in norm_needle.split()):
         return False
     norm_haystack = normalized_compare_text(lower_haystack)
@@ -732,6 +762,12 @@ def rerank_family_hits(
     lower_query = query.lower().strip()
     query_tokens_norm = compare_tokens(query)
     max_base_score = max((item.get("score", 0.0) for item in family_hits), default=0.0)
+    base_matched_bonus = max(2.5, max_base_score * 0.6)
+    has_literal_title_match = bool(lower_query) and any(
+        item.get("family_id") in matched_family_ids
+        and (item.get("title") or "").lower().strip() == lower_query
+        for item in family_hits
+    )
     reranked: list[dict[str, Any]] = []
     for item in family_hits:
         raw_support = lexical_support_for_tokens(raw_query_tokens, item)
@@ -739,9 +775,16 @@ def rerank_family_hits(
         title_tokens_norm = compare_tokens(title)
         matched_bonus = 0.0
         if item.get("family_id") in matched_family_ids:
-            matched_bonus = max(2.5, max_base_score * 0.6)
-            if title == lower_query or (
-                bool(title_tokens_norm) and title_tokens_norm == query_tokens_norm
+            matched_bonus = base_matched_bonus
+            if title == lower_query:
+                matched_bonus = max(
+                    matched_bonus + 0.8,
+                    max_base_score + base_matched_bonus + 2.0,
+                )
+            elif (
+                not has_literal_title_match
+                and bool(title_tokens_norm)
+                and title_tokens_norm == query_tokens_norm
             ):
                 matched_bonus = max(matched_bonus + 0.8, max_base_score + 2.0)
         score = round(item.get("score", 0.0) + matched_bonus + (0.45 * raw_support), 4)

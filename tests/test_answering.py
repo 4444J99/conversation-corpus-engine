@@ -6,10 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from conversation_corpus_engine.answering import (
+    _normalized_compare_text_cached,
     build_answer,
     build_documents,
+    compare_tokens,
+    contains_compare_phrase,
     exact_alias_label_tokens,
     expand_query_tokens,
+    normalized_compare_text,
     render_answer_markdown,
     render_answer_text,
     rerank_family_hits,
@@ -855,6 +859,172 @@ def test_exact_alias_distinguishes_version_identifiers(tmp_path: Path) -> None:
 
     k8s = search_documents_v4(tmp_path, "k8s", limit=3)
     assert build_answer("k8s", k8s)["answer_state"] == "grounded"
+
+
+def test_compare_tokens_and_phrase_distinguish_identifier_symbols() -> None:
+    assert compare_tokens("C++") == ["c++"]
+    assert compare_tokens("C#") == ["c#"]
+    assert compare_tokens("C++?") == ["c++"]
+    assert compare_tokens("C#,") == ["c#"]
+    assert compare_tokens("F#") == ["f#"]
+
+    assert not contains_compare_phrase("C++ guide", "C# guide")
+    assert not contains_compare_phrase("C#", "C++ guide")
+    assert not contains_compare_phrase("C", "C++ guide")
+    assert contains_compare_phrase("C++ guide", "C++ guide?")
+    assert contains_compare_phrase("C#", "Use C# in production.")
+
+
+def test_exact_alias_distinguishes_identifier_symbols(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    _write_json(
+        corpus_dir / "threads-index.json",
+        [
+            {
+                "thread_uid": "thread-csharp",
+                "title_normalized": "C Sharp runtime notes",
+                "semantic_summary": "C Sharp runtime notes cover managed assemblies.",
+                "semantic_v3_themes": ["runtime", "assemblies"],
+                "semantic_v3_entities": ["C Sharp"],
+                "family_ids": ["family-csharp"],
+            }
+        ],
+    )
+    _write_json(
+        corpus_dir / "semantic-v3-index.json",
+        {
+            "threads": [
+                {
+                    "thread_uid": "thread-csharp",
+                    "title": "C Sharp runtime notes",
+                    "summary": "C Sharp runtime notes",
+                    "search_text": "C Sharp runtime notes cover managed assemblies.",
+                    "family_ids": ["family-csharp"],
+                }
+            ]
+        },
+    )
+    _write_json(corpus_dir / "pairs-index.json", [])
+    _write_json(
+        corpus_dir / "doctrine-briefs.json",
+        [
+            {
+                "family_id": "family-csharp",
+                "canonical_title": "C Sharp runtime",
+                "canonical_thread_uid": "thread-csharp",
+                "stable_themes": ["runtime", "assemblies"],
+                "brief_text": "C Sharp runtime notes cover managed assemblies.",
+            }
+        ],
+    )
+    _write_json(
+        corpus_dir / "family-dossiers.json",
+        [
+            {
+                "family_id": "family-csharp",
+                "canonical_title": "C Sharp runtime",
+                "canonical_thread_uid": "thread-csharp",
+                "stable_themes": ["runtime", "assemblies"],
+                "doctrine_summary": "C Sharp runtime notes cover managed assemblies.",
+                "key_entities": [{"canonical_label": "C Sharp", "entity_type": "language"}],
+            }
+        ],
+    )
+    _write_json(
+        corpus_dir / "canonical-entities.json",
+        [
+            {
+                "canonical_entity_id": "entity-csharp",
+                "canonical_label": "C Sharp",
+                "entity_type": "language",
+                "aliases": ["C#"],
+            }
+        ],
+    )
+    _write_json(corpus_dir / "entity-aliases.json", [])
+
+    corpus = build_documents(tmp_path)
+    assert exact_alias_label_tokens("C#", corpus) == ["sharp"]
+    assert exact_alias_label_tokens("C++", corpus) == []
+
+    cpp = search_documents_v4(tmp_path, "C++", limit=3)
+    assert cpp["hits"] == []
+    assert build_answer("C++", cpp)["answer_state"] != "grounded"
+
+    csharp = search_documents_v4(tmp_path, "C#", limit=3)
+    assert csharp["hits"]
+    assert build_answer("C#", csharp)["answer_state"] == "grounded"
+
+
+def test_exact_title_distinguishes_identifier_symbols_and_prefers_literal_title(
+    tmp_path: Path,
+) -> None:
+    _write_version_corpus(
+        tmp_path,
+        [
+            ("csharp", "C# guide", "guide", {"guide": 1.0}),
+            ("cpp", "C++ guide", "", {}),
+        ],
+    )
+    result = search_documents_v4(tmp_path, "C++ guide", mode="family_brief", limit=1)
+    assert result["family_hits"][0]["title"] == "C++ guide"
+
+    punct_dir = tmp_path / "punct"
+    _write_version_corpus(
+        punct_dir,
+        [
+            ("slash", "Alpha / Beta", "alpha beta", {"alpha": 1.0, "beta": 1.0}),
+            ("colon", "Alpha: Beta", "", {}),
+        ],
+    )
+    literal = search_documents_v4(punct_dir, "Alpha: Beta", mode="family_brief", limit=1)
+    assert literal["family_hits"][0]["title"] == "Alpha: Beta"
+
+    stripped_dir = tmp_path / "stripped"
+    _write_version_corpus(
+        stripped_dir,
+        [
+            ("other", "Alpha Beta Overview", "alpha beta", {"alpha": 1.0, "beta": 1.0}),
+            ("colon", "Alpha: Beta", "", {}),
+        ],
+    )
+    stripped = search_documents_v4(stripped_dir, "Alpha Beta", mode="family_brief", limit=1)
+    assert stripped["family_hits"][0]["title"] == "Alpha: Beta"
+
+
+def test_normalized_compare_cache_skips_large_bodies_and_fast_path_respects_boundaries() -> None:
+    _normalized_compare_text_cached.cache_clear()
+    large_prefix = ("filler " * 200) + "Python 30 notes " + ("tail " * 200)
+    large_exact = ("filler " * 200) + "Python 3 notes " + ("tail " * 200)
+    large_punct = ("filler " * 200) + "Archive, notes " + ("tail " * 200)
+
+    assert not contains_compare_phrase("Python 3", large_prefix)
+    assert contains_compare_phrase("Python 3", large_exact)
+    assert contains_compare_phrase("archive notes", large_punct)
+    assert normalized_compare_text(large_exact).startswith("filler")
+    # Only the short needles ("Python 3", "archive notes") are cached; large bodies are not retained.
+    assert _normalized_compare_text_cached.cache_info().currsize <= 4
+
+
+def test_matched_family_rescue_computes_diagnostics_and_snippet(tmp_path: Path) -> None:
+    families = [
+        (
+            f"high-{i}",
+            f"Distractor family {i}",
+            "target phrase repeated target phrase repeated",
+            {"target": 1.0, "phrase": 1.0},
+        )
+        for i in range(7)
+    ]
+    families.append(("rescued", "Target Phrase", "Rescued body context for target phrase.", {}))
+    _write_version_corpus(tmp_path, families)
+
+    result = search_documents_v4(tmp_path, "Target Phrase", mode="family_brief", limit=3)
+    top = result["family_hits"][0]
+    assert top["family_id"] == "family-rescued"
+    assert top["diagnostics"]["matched_family_bonus"] > 0.0
+    assert top["diagnostics"]["phrase_boost"] == 0.8
+    assert top["snippet"]
 
 
 if __name__ == "__main__":
