@@ -626,9 +626,7 @@ def score_document(
             sum(vector_terms.get(token, 0.0) for token in expanded_only) / exp_size
         )
 
-    vector_score = (
-        raw_vector_score + (0.6 * synonym_vector_score) + (0.25 * expanded_vector_score)
-    )
+    vector_score = raw_vector_score + (0.6 * synonym_vector_score) + (0.25 * expanded_vector_score)
     # Match query phrases at compare-token boundaries so numeral/identifier prefixes
     # such as "Python 3" do not match "Python 30 notes".
     phrase_hit = bool(lower_query) and (
@@ -675,7 +673,15 @@ def score_document(
         + (0.9 * title_boost)
         + (0.35 * text_boost)
         + (0.9 * raw_vector_score)
-        + (0.55 * ((1.6 * synonym_coverage) + (0.9 * synonym_title_boost) + (0.35 * synonym_text_boost) + (0.9 * synonym_vector_score)))
+        + (
+            0.55
+            * (
+                (1.6 * synonym_coverage)
+                + (0.9 * synonym_title_boost)
+                + (0.35 * synonym_text_boost)
+                + (0.9 * synonym_vector_score)
+            )
+        )
         + (0.25 * expanded_coverage)
         + (0.2 * expanded_vector_score)
         + phrase_boost
