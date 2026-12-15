@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from conversation_corpus_engine.answering import (
+    _contains_bounded_literal,
     _normalized_compare_text_cached,
     build_answer,
     build_documents,
@@ -14,6 +15,7 @@ from conversation_corpus_engine.answering import (
     exact_alias_label_tokens,
     expand_query_tokens,
     normalized_compare_text,
+    rank_documents,
     render_answer_markdown,
     render_answer_text,
     rerank_family_hits,
@@ -1016,15 +1018,65 @@ def test_matched_family_rescue_computes_diagnostics_and_snippet(tmp_path: Path) 
         )
         for i in range(7)
     ]
-    families.append(("rescued", "Target Phrase", "Rescued body context for target phrase.", {}))
+    families.append(("alpha", "Target Phrase", "Rescued body context for target phrase.", {}))
     _write_version_corpus(tmp_path, families)
+
+    corpus = build_documents(tmp_path)
+    raw_tokens = tokenize("Target Phrase")
+    expanded_tokens = expand_query_tokens("Target Phrase", corpus)
+    initial_hits = rank_documents(
+        "Target Phrase",
+        expanded_tokens,
+        corpus["family_docs"],
+        limit=6,
+        kind_multiplier={"family_brief": 1.9, "family_dossier": 1.6},
+        raw_query_tokens=raw_tokens,
+    )
+    assert all(hit["family_id"] != "family-alpha" for hit in initial_hits)
 
     result = search_documents_v4(tmp_path, "Target Phrase", mode="family_brief", limit=3)
     top = result["family_hits"][0]
-    assert top["family_id"] == "family-rescued"
+    assert top["family_id"] == "family-alpha"
     assert top["diagnostics"]["matched_family_bonus"] > 0.0
     assert top["diagnostics"]["phrase_boost"] == 0.8
     assert top["snippet"]
+
+
+def test_curated_query_synonyms_remain_grounded_in_ledger_modes(tmp_path: Path) -> None:
+    root = _seed_answer_corpus(tmp_path)
+
+    retrieval = search_documents_v4(root, "actions", mode="action")
+    assert retrieval["hits"]
+    assert retrieval["hits"][0]["doc_id"] == "action:action-alpha"
+    assert retrieval["hits"][0]["diagnostics"]["synonym_coverage"] == 1.0
+
+    answer = build_answer("actions", retrieval, mode="action")
+    assert answer["answer_state"] == "grounded"
+    assert "action:action-alpha" in answer["citations"]
+
+    control_retrieval = search_documents_v4(root, "implement alpha registry", mode="action")
+    control_answer = build_answer("implement alpha registry", control_retrieval, mode="action")
+    assert control_answer["answer_state"] == "grounded"
+    assert "action:action-alpha" in control_answer["citations"]
+
+    # Literal query matches still outrank curated-synonym-only matches.
+    literal_doc = {"title": "Actions log", "text": "Actions log", "vector_terms": {"actions": 1.0}}
+    synonym_doc = {
+        "title": "Implement log",
+        "text": "Implement log",
+        "vector_terms": {"implement": 1.0},
+    }
+    literal_score, _ = score_document("actions", ["actions", "implement"], literal_doc)
+    synonym_score, _ = score_document("actions", ["actions", "implement"], synonym_doc)
+    assert literal_score > synonym_score
+
+
+def test_bounded_literal_fast_path_caps_attempts_and_falls_back() -> None:
+    needle = "a" * 200
+    long_run = "a" * 1000
+    assert _contains_bounded_literal(needle, long_run) is None
+    assert not contains_compare_phrase(needle, long_run)
+    assert contains_compare_phrase(needle, f"{long_run} {needle}")
 
 
 if __name__ == "__main__":

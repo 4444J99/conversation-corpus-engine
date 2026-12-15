@@ -82,6 +82,7 @@ def tokenize(text: str) -> list[str]:
 COMPARE_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+#-]*")
 _COMPARE_TOKEN_CHAR_SET = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_+#-")
 _NORMALIZED_COMPARE_CACHE_MAX_LEN = 512
+_LITERAL_MATCH_MAX_ATTEMPTS = 64
 
 
 def compare_tokens(text: str) -> list[str]:
@@ -105,11 +106,16 @@ def _compare_content_tokens(text: str) -> set[str]:
     return {token for token in compare_tokens(text) if token not in STOP_WORDS}
 
 
-def _contains_bounded_literal(norm_needle: str, lower_haystack: str) -> bool:
-    """Fast path: match literal needle occurrences bounded by non-token characters."""
+def _contains_bounded_literal(norm_needle: str, lower_haystack: str) -> bool | None:
+    """Fast path: match literal needle occurrences bounded by non-token characters.
+
+    Returns True/False when resolved within the attempt cap, or None to fall back to
+    full compare-token normalization (avoiding quadratic scans on repeated substrings).
+    """
     needle_len = len(norm_needle)
     haystack_len = len(lower_haystack)
     start = 0
+    attempts = 0
     while True:
         idx = lower_haystack.find(norm_needle, start)
         if idx < 0:
@@ -119,6 +125,9 @@ def _contains_bounded_literal(norm_needle: str, lower_haystack: str) -> bool:
         right_ok = end == haystack_len or lower_haystack[end] not in _COMPARE_TOKEN_CHAR_SET
         if left_ok and right_ok:
             return True
+        attempts += 1
+        if attempts >= _LITERAL_MATCH_MAX_ATTEMPTS:
+            return None
         start = idx + 1
 
 
@@ -130,7 +139,7 @@ def contains_compare_phrase(needle: str, haystack: str) -> bool:
     lower_haystack = (haystack or "").lower()
     if not lower_haystack:
         return False
-    if _contains_bounded_literal(norm_needle, lower_haystack):
+    if _contains_bounded_literal(norm_needle, lower_haystack) is True:
         return True
     if not all(token in lower_haystack for token in norm_needle.split()):
         return False
@@ -548,7 +557,23 @@ def score_document(
     ]
     support_tokens = raw_content + alias_extra
     support_set = set(support_tokens)
-    expanded_only = [token for token in query_tokens if token not in support_set]
+    # Curated QUERY_SYNONYMS (e.g. "actions" -> "implement"/"task"/"todo"/"pressure")
+    # represent intentional ledger/query alternatives, distinct from weaker corpus-derived
+    # thematic expansion. Score them per raw query token without diluting literal matches.
+    synonym_groups: list[tuple[str, list[str]]] = []
+    synonym_set: set[str] = set()
+    for token in raw_content:
+        syns = [
+            s
+            for s in unique_preserve(QUERY_SYNONYMS.get(token, []))
+            if s not in STOP_WORDS and s not in support_set
+        ]
+        if syns:
+            synonym_groups.append((token, syns))
+            synonym_set.update(syns)
+    expanded_only = [
+        token for token in query_tokens if token not in support_set and token not in synonym_set
+    ]
 
     raw_size = max(1, len(support_tokens))
     token_hits = sum(1 for token in support_tokens if token in lower_text or token in lower_title)
@@ -558,6 +583,38 @@ def score_document(
     title_boost = title_hits / raw_size
     text_boost = text_hits / raw_size
     raw_vector_score = sum(vector_terms.get(token, 0.0) for token in support_tokens) / raw_size
+
+    synonym_coverage = 0.0
+    synonym_title_boost = 0.0
+    synonym_text_boost = 0.0
+    synonym_vector_score = 0.0
+    if synonym_groups:
+        syn_any_hits = sum(
+            1
+            for token, syns in synonym_groups
+            if token not in lower_title
+            and token not in lower_text
+            and any(s in lower_title or s in lower_text for s in syns)
+        )
+        syn_title_hits = sum(
+            1
+            for token, syns in synonym_groups
+            if token not in lower_title and any(s in lower_title for s in syns)
+        )
+        syn_text_hits = sum(
+            1
+            for token, syns in synonym_groups
+            if token not in lower_text and any(s in lower_text for s in syns)
+        )
+        syn_vec_sum = sum(
+            max((vector_terms.get(s, 0.0) for s in syns), default=0.0)
+            for token, syns in synonym_groups
+            if vector_terms.get(token, 0.0) == 0.0
+        )
+        synonym_coverage = syn_any_hits / raw_size
+        synonym_title_boost = syn_title_hits / raw_size
+        synonym_text_boost = syn_text_hits / raw_size
+        synonym_vector_score = syn_vec_sum / raw_size
 
     expanded_coverage = 0.0
     expanded_vector_score = 0.0
@@ -569,7 +626,9 @@ def score_document(
             sum(vector_terms.get(token, 0.0) for token in expanded_only) / exp_size
         )
 
-    vector_score = raw_vector_score + (0.25 * expanded_vector_score)
+    vector_score = (
+        raw_vector_score + (0.6 * synonym_vector_score) + (0.25 * expanded_vector_score)
+    )
     # Match query phrases at compare-token boundaries so numeral/identifier prefixes
     # such as "Python 3" do not match "Python 30 notes".
     phrase_hit = bool(lower_query) and (
@@ -589,6 +648,7 @@ def score_document(
         and document.get("thread_uid") == document.get("canonical_thread_uid")
         and (
             coverage > 0
+            or synonym_coverage > 0
             or expanded_coverage > 0
             or vector_score > 0
             or phrase_boost > 0
@@ -603,6 +663,7 @@ def score_document(
         "title_boost": round(title_boost, 4),
         "text_boost": round(text_boost, 4),
         "vector_score": round(vector_score, 4),
+        "synonym_coverage": round(synonym_coverage, 4),
         "expanded_coverage": round(expanded_coverage, 4),
         "phrase_boost": round(phrase_boost, 4),
         "family_prior": round(family_prior, 4),
@@ -614,6 +675,7 @@ def score_document(
         + (0.9 * title_boost)
         + (0.35 * text_boost)
         + (0.9 * raw_vector_score)
+        + (0.55 * ((1.6 * synonym_coverage) + (0.9 * synonym_title_boost) + (0.35 * synonym_text_boost) + (0.9 * synonym_vector_score)))
         + (0.25 * expanded_coverage)
         + (0.2 * expanded_vector_score)
         + phrase_boost
@@ -1101,6 +1163,7 @@ def determine_answer_state(
         diagnostics.get("coverage", 0.0),
         diagnostics.get("title_boost", 0.0),
         diagnostics.get("text_boost", 0.0),
+        0.6 * diagnostics.get("synonym_coverage", 0.0),
     )
     lexical_signal = max(lexical_signal, lexical_support_for_tokens(raw_query_tokens, top_hit))
     semantic_signal = diagnostics.get("vector_score", 0.0) + diagnostics.get("phrase_boost", 0.0)
