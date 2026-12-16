@@ -888,3 +888,153 @@ def test_codex_later_matching_header_cannot_override_wrong_primary(tmp_path):
     item = next(iter_estate(estate(tmp_path, [("codex", "child", source)])))
     assert not item.messages
     assert any("identity_mismatch" in f for f in item.extra["findings"])
+
+
+def _ag_fixture(tmp_path, *, db_max=2, summary_count=3, truncated=False, gap=False):
+    root = tmp_path / "ag"
+    transcript = root / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hello"},
+        {"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "parent"},
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "answer",
+            "thinking": "reasoning",
+            "tool_calls": [{"name": "test"}],
+            "truncated_fields": ["content"] if truncated else [],
+        },
+    ]
+    if gap:
+        records.pop(1)
+    raw = b"".join((json.dumps(r) + "\n").encode() for r in records)
+    transcript.write_bytes(raw)
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    (chunks / "00000000.jsonl").write_bytes(raw[:17])
+    (chunks / "00000001.jsonl").write_bytes(raw[17:])
+    db = root / "conversations" / "sid.db"
+    db.parent.mkdir()
+    with sqlite3.connect(db) as connection:
+        connection.executescript(
+            "CREATE TABLE trajectory_meta (cascade_id TEXT);"
+            "INSERT INTO trajectory_meta VALUES ('sid');"
+            "CREATE TABLE steps (idx INTEGER, step_payload BLOB);"
+        )
+        connection.execute("INSERT INTO steps VALUES (?, ?)", (db_max, b"\x0a\x04text"))
+    summary = root / "conversation_summaries.db"
+    with sqlite3.connect(summary) as connection:
+        connection.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, "
+            "preview TEXT, step_count INTEGER, last_modified_time TEXT, "
+            "parent_conversation_id TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO conversation_summaries VALUES ('sid', '', '', ?, '', NULL)",
+            (summary_count,),
+        )
+    observations = [
+        ("antigravity", str(transcript), "transcript", "sid"),
+        ("antigravity", str(summary), "summary", "sid"),
+    ]
+    return next(iter_estate(estate(tmp_path, [("antigravity", "sid", db)], observations)))
+
+
+def test_antigravity_chunk_bytes_roles_and_covered_mirrors(tmp_path):
+    item = _ag_fixture(tmp_path)
+    assert item.extra["body_status"] == "full"
+    assert [(m.role, m.channel, m.text) for m in item.messages[:4]] == [
+        ("user", "typed", "hello"),
+        ("system", "system", "parent"),
+        ("assistant", "reply", "answer"),
+        ("assistant", "thinking", "reasoning"),
+    ]
+    assert item.messages[4].role == "tool"
+    assert (
+        sum(
+            o.get("mirror_coverage") == "transcript_steps"
+            for o in item.extra["source_observations"]
+        )
+        == 2
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"db_max": 3}, {"summary_count": 4}, {"truncated": True}, {"gap": True}]
+)
+def test_antigravity_incomplete_evidence_stays_partial(tmp_path, kwargs):
+    item = _ag_fixture(tmp_path, **kwargs)
+    assert item.extra["body_status"] == "partial"
+    if kwargs.get("truncated"):
+        assert any(x.startswith("transcript_truncated_fields:") for x in item.extra["findings"])
+    if kwargs.get("gap"):
+        assert any(x.startswith("transcript_missing_steps:") for x in item.extra["findings"])
+
+
+def test_antigravity_joined_chunks_extend_main_and_preserve_generic_output(tmp_path):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    first = (
+        json.dumps(
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "q"}
+        )
+        + "\n"
+    )
+    second = (
+        json.dumps({"step_index": 1, "type": "GENERIC", "source": "MODEL", "content": "result"})
+        + "\n"
+    )
+    transcript.write_text(first)
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    data = (first + second).encode()
+    (chunks / "00000000.jsonl").write_bytes(data[:11])
+    (chunks / "00000001.jsonl").write_bytes(data[11:])
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "full"
+    assert [(m.role, m.text) for m in item.messages] == [("user", "q"), ("tool", "result")]
+    assert item.extra["source_observations"][0]["hash_scope"] == "ordered-chunk-bytes"
+    (chunks / "00000000.jsonl").write_bytes(b"different")
+    (tmp_path / "estate.sqlite").unlink()
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert any(x.startswith("transcript_chunk_mismatch:") for x in item.extra["findings"])
+
+
+def test_antigravity_duplicate_steps_and_chunk_gaps_are_partial(tmp_path):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    row = {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "q"}
+    raw = ((json.dumps(row) + "\n") * 2).encode()
+    transcript.write_bytes(raw)
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    (chunks / "00000000.jsonl").write_bytes(raw[:10])
+    (chunks / "00000002.jsonl").write_bytes(raw[10:])
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert {x.split(":", 1)[0] for x in item.extra["findings"]} >= {
+        "transcript_duplicate_step",
+        "transcript_chunk_sequence",
+    }
+
+
+def test_antigravity_unsupported_origin_and_type_are_not_full(tmp_path):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    jsonl(
+        transcript,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "SYSTEM", "content": "parent"},
+            {"step_index": 1, "type": "FUTURE_STEP", "source": "MODEL", "content": "unknown"},
+        ],
+    )
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert all(m.role == "system" for m in item.messages)
+    assert {x.split(":", 1)[0] for x in item.extra["findings"]} >= {
+        "unrecognized_user_origin",
+        "unsupported_transcript_step_type",
+    }

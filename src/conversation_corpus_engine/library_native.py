@@ -31,6 +31,7 @@ from .archive_model import Conversation, Message, to_iso
 READER = "library-native@1.1.2"
 OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
+ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.5"
 PROVIDERS = {
     "codex": "codex",
     "claude": "claudecode",
@@ -116,6 +117,7 @@ class _Body:
         self.read_paths: set[str] = set()
         self.parent: str | None = None
         self.opencode_v2_bodies: dict[tuple[str, str], dict[str, Message]] = defaultdict(dict)
+        self.antigravity_steps: set[int] | None = None
 
     def finding(self, code: str, path: Path, detail: str = "") -> None:
         entry = f"{code}:{path}" + (f":{detail}" if detail else "")
@@ -630,7 +632,62 @@ def _native_records(
             _gemini_record(record, path, body, f"{path}#line-{line}")
     elif family == "antigravity":
         for line, record in records:
-            if "messages" in record:
+            if "step_index" in record:
+                step = record.get("step_index")
+                locator = f"{path}#line-{line}"
+                if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+                    body.finding("invalid_transcript_step", path, str(line))
+                    continue
+                if body.antigravity_steps is not None:
+                    if step in body.antigravity_steps:
+                        body.finding("transcript_duplicate_step", path, str(step))
+                    body.antigravity_steps.add(step)
+                kind = record.get("type")
+                if kind not in {
+                    "USER_INPUT",
+                    "SYSTEM_MESSAGE",
+                    "PLANNER_RESPONSE",
+                    "GENERIC",
+                    "ERROR_MESSAGE",
+                    "CHECKPOINT",
+                }:
+                    body.finding("unsupported_transcript_step_type", path, str(step))
+                if kind == "USER_INPUT" and record.get("source") != "USER_EXPLICIT":
+                    body.finding("unrecognized_user_origin", path, str(step))
+                role = (
+                    "user"
+                    if kind == "USER_INPUT" and record.get("source") == "USER_EXPLICIT"
+                    else "assistant"
+                    if kind == "PLANNER_RESPONSE"
+                    else "tool"
+                    if kind == "GENERIC"
+                    else "system"
+                )
+                event = {"id": f"step-{step}", "timestamp": record.get("created_at")}
+                body.add(event, record.get("content"), role, locator, kind="antigravity-content")
+                if record.get("thinking"):
+                    body.add(
+                        event,
+                        {"type": "thinking", "thinking": record["thinking"]},
+                        "assistant",
+                        locator,
+                        kind="antigravity-thinking",
+                    )
+                if record.get("tool_calls"):
+                    body.add(
+                        event,
+                        {"type": "tool_use", "calls": record["tool_calls"]},
+                        "tool",
+                        locator,
+                        kind="antigravity-calls",
+                    )
+                if record.get("error"):
+                    body.add(
+                        event, str(record["error"]), "system", locator, kind="antigravity-error"
+                    )
+                if record.get("truncated_fields"):
+                    body.finding("transcript_truncated_fields", path, str(step))
+            elif "messages" in record:
                 for index, message in enumerate(record["messages"]):
                     if isinstance(message, dict):
                         body.add(
@@ -915,6 +972,8 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        if family == "antigravity":
+            observation["_transcript_covered"] = _antigravity_database_covered(connection, body)
         if family == "codex" and "threads" in tables:
             observation["content_role"] = "native-metadata"
             for row in rows("SELECT id,rollout_path FROM threads WHERE id=?", (body.native_id,)):
@@ -1088,6 +1147,39 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
         connection.close()
 
 
+def _antigravity_database_covered(connection: sqlite3.Connection, body: _Body) -> bool:
+    steps = body.antigravity_steps
+    if body.findings or not steps or min(steps) != 0 or len(steps) != max(steps) + 1:
+        return False
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "steps" in tables and "trajectory_meta" in tables:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(trajectory_meta)")}
+            identity = "cascade_id" if "cascade_id" in columns else "trajectory_id"
+            ids = {
+                str(row[0])
+                for row in connection.execute(f'SELECT "{identity}" FROM trajectory_meta')
+            }
+            maximum = connection.execute("SELECT max(idx) FROM steps").fetchone()[0]
+            return (
+                ids == {body.native_id} and isinstance(maximum, int) and 0 <= maximum <= max(steps)
+            )
+        if "conversation_summaries" in tables:
+            rows = connection.execute(
+                "SELECT step_count FROM conversation_summaries WHERE conversation_id=?",
+                (body.native_id,),
+            ).fetchall()
+            return bool(rows) and all(
+                isinstance(row[0], int) and 0 <= row[0] <= max(steps) + 1 for row in rows
+            )
+    except (sqlite3.Error, OSError, ValueError):
+        pass
+    return False
+
+
 def _read_source(
     path: Path, family: str, body: _Body, object_key: str = "", depth: int = 0
 ) -> None:
@@ -1101,7 +1193,13 @@ def _read_source(
     observation: dict[str, Any] = {
         "source_path": identity,
         "object_key": object_key,
-        "reader": CURSOR_TRANSCRIPT_READER if family == "cursor" else READER,
+        "reader": (
+            CURSOR_TRANSCRIPT_READER
+            if family == "cursor"
+            else ANTIGRAVITY_TRANSCRIPT_READER
+            if family == "antigravity"
+            else READER
+        ),
     }
     if observation in body.observations:
         return
@@ -1139,7 +1237,24 @@ def _read_source(
             body.finding("source_missing", path)
             return
         if path.suffix in {".db", ".sqlite", ".sqlite3"}:
-            _database(path, family, body, observation)
+            before_messages, before_findings = len(body.messages), len(body.findings)
+            before_seen = body.seen.copy() if family == "antigravity" else {}
+            before_versions = body.versions.copy() if family == "antigravity" else {}
+            try:
+                _database(path, family, body, observation)
+            finally:
+                covered = observation.pop("_transcript_covered", False)
+            allowed = {
+                "summary_metadata_only",
+                "protobuf_text_recovered_without_schema",
+                "unsupported_binary_step_payload",
+            }
+            new_findings = body.findings[before_findings:]
+            if covered and all(f.split(":", 1)[0] in allowed for f in new_findings):
+                del body.messages[before_messages:]
+                del body.findings[before_findings:]
+                body.seen, body.versions = before_seen, before_versions
+                observation["mirror_coverage"] = "transcript_steps"
             return
         base_suffix = path.with_suffix("").suffix if path.suffix in {".gz", ".zst"} else path.suffix
         if base_suffix not in {".json", ".jsonl"} and not (
@@ -1149,6 +1264,42 @@ def _read_source(
             return
         raw, digest = read_native_source_bytes(path, body.limit)
         observation.update(sha256=digest, hash_scope="source-file", size_bytes=path.stat().st_size)
+        is_transcript = (
+            family == "antigravity"
+            and path.name == "transcript_full.jsonl"
+            and path.parent.parent.name == ".system_generated"
+            and path.parent.parent.parent.name == body.native_id
+        )
+        if is_transcript:
+            body.antigravity_steps = set()
+            chunk_dir = path.parent / "chunks" / "transcript_full"
+            if chunk_dir.is_dir():
+                chunks = sorted(chunk_dir.glob("*.jsonl"))
+                if any(not c.resolve().is_relative_to(path.parent.resolve()) for c in chunks):
+                    body.finding("transcript_chunk_path_escape", path)
+                elif chunks:
+                    if any(not c.stem.isdecimal() for c in chunks) or [
+                        int(c.stem) for c in chunks if c.stem.isdecimal()
+                    ] != list(range(len(chunks))):
+                        body.finding("transcript_chunk_sequence", path)
+                    if sum(c.stat().st_size for c in chunks) > body.limit:
+                        raise ValueError("source_too_large")
+                    parts = [read_native_source_bytes(c, body.limit)[0] for c in chunks]
+                    joined = b"".join(parts)
+                    if len(joined) > body.limit:
+                        raise ValueError("source_too_large")
+                    if joined == raw:
+                        observation["chunks_match"] = True
+                    elif joined.startswith(raw):
+                        raw = joined
+                        observation["chunks_extended"] = True
+                        observation.update(
+                            sha256=hashlib.sha256(joined).hexdigest(),
+                            hash_scope="ordered-chunk-bytes",
+                            size_bytes=len(joined),
+                        )
+                    else:
+                        body.finding("transcript_chunk_mismatch", path)
         text = raw.decode("utf-8")
         base_suffix = path.with_suffix("").suffix if path.suffix in {".gz", ".zst"} else path.suffix
         if base_suffix == ".jsonl":
@@ -1165,6 +1316,17 @@ def _read_source(
                 except json.JSONDecodeError:
                     body.finding("invalid_json", path, str(number))
             _native_records(family, records, path, body)
+            if is_transcript and any("step_index" not in record for _, record in records):
+                body.finding("transcript_missing_step_index", path)
+            if (
+                is_transcript
+                and body.antigravity_steps
+                and (
+                    min(body.antigravity_steps) != 0
+                    or len(body.antigravity_steps) != max(body.antigravity_steps) + 1
+                )
+            ):
+                body.finding("transcript_missing_steps", path)
         elif base_suffix == ".json":
             payload = json.loads(text)
             if isinstance(payload, dict) and (
@@ -1250,6 +1412,8 @@ def iter_estate(
             custody = record.get("custody_path")
             if custody and not any(path == custody for path, _ in declared):
                 declared = [(custody, "custody_path"), *declared]
+            if family == "antigravity":
+                declared.sort(key=lambda item: Path(item[0]).name != "transcript_full.jsonl")
             for source, key in declared:
                 _read_source(Path(source).expanduser(), family, body, str(key))
             if body.opencode_v2_bodies:
@@ -1271,6 +1435,8 @@ def iter_estate(
                     if any(o["reader"] == OPENCODE_V2_PARTS_READER for o in body.observations)
                     else CURSOR_TRANSCRIPT_READER
                     if family == "cursor"
+                    else ANTIGRAVITY_TRANSCRIPT_READER
+                    if family == "antigravity"
                     else READER
                 ),
                 "inventory_database": str(database),

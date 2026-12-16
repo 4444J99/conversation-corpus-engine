@@ -1233,6 +1233,11 @@ def _antigravity(run: _Run, sources: Sequence[Path]) -> None:
             if not databases:
                 _unresolved(run.conn, family, path, "source", "no_native_databases")
             units.extend(("database", database) for database in databases)
+            for candidate in sorted(
+                (path / "brain").glob("*/.system_generated/logs/transcript_full.jsonl")
+            ):
+                if resolved := _contained(run, family, path, candidate):
+                    units.append(("transcript", resolved))
         elif path.is_file():
             units.append(("database" if path.suffix in DATABASE_SUFFIXES else "census", path))
         else:
@@ -1242,12 +1247,25 @@ def _antigravity(run: _Run, sources: Sequence[Path]) -> None:
         family,
         units,
         probe=lambda unit: unit[1],
-        scope=lambda unit: _census_base(unit[1]) if unit[0] == "census" else None,
+        scope=lambda unit: (
+            _census_base(unit[1])
+            if unit[0] == "census"
+            else ("transcript", str(unit[1]))
+            if unit[0] == "transcript"
+            else None
+        ),
     ):
         run.check()
         with _source(run, family, path):
             if kind == "database":
                 _antigravity_database(run, path)
+            elif kind == "transcript":
+                sid = path.parent.parent.parent.name
+                if not run.conn.execute(
+                    "SELECT 1 FROM sessions WHERE agent_family=? AND session_id=?", (family, sid)
+                ).fetchone():
+                    _upsert(run.conn, family, sid, path)
+                _observe(run.conn, family, path, "transcript", sid)
             else:
                 _antigravity_census(run, path)
 

@@ -1962,3 +1962,20 @@ def test_claude_root_body_flags_unidentified_sidechain_records(tmp_path):
     (record,) = list(iter_estate(tmp_path / "out" / "session-corpus.db"))
     assert record.extra["body_status"] == "partial"
     assert any(f.startswith("sidechain_without_agent_identity") for f in record.extra["findings"])
+
+
+def test_antigravity_inventory_discovers_brain_transcripts(tmp_path):
+    root = tmp_path / "ag"
+    transcript = (
+        root / "brain" / "session-1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        '{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"synthetic"}\n'
+    )
+    run_inventory(tmp_path, antigravity_sources=[root])
+    assert "session-1" in kinds(tmp_path, "antigravity")
+    assert any(
+        o[0] == str(transcript.resolve()) and o[1] == "transcript"
+        for o in observed(tmp_path, "antigravity")
+    )
