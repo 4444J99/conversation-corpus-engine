@@ -22,7 +22,9 @@ from .library_build import (
     DEFAULT_VAULT_PROFILE,
     build_library,
     current_generation,
+    load_published_manifest,
     publish_library,
+    refresh_library,
     verify_candidate,
 )
 from .library_cards import export_cards, is_card_folder, verify_cards
@@ -691,6 +693,36 @@ def add_library_parser(subparsers: Any) -> Any:
         default=DEFAULT_VAULT_PROFILE,
         help="Reading vault written into the generation: none (default, no vault), cards "
         "(one capped card per record) or full (whole records in capped linked parts)",
+    )
+    refresh = sub.add_parser(
+        "refresh",
+        help="Refresh the published library in place without staging a second corpus copy",
+        description=(
+            "Update the published generation's database in place (WAL mode) from an explicit "
+            "source manifest or the generation's recorded sources.json, append accepted revisions, "
+            "incrementally reindex changed records, regenerate owned exports when evidence or "
+            "profile changed, verify the database and exports, and publish a new snapshot pointer."
+        ),
+    )
+    common(refresh)
+    refresh.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Source manifest JSON (defaults to the current published generation's sources.json)",
+    )
+    refresh.add_argument(
+        "--vault-profile",
+        choices=VAULT_PROFILES,
+        default=None,
+        help="Optional reading vault profile override: none, cards, or full "
+        "(defaults to keeping the current generation's vault profile)",
+    )
+    refresh.add_argument(
+        "--prune-retired",
+        action="store_true",
+        help="Remove older retired generation directories after successful publication so only "
+        "one corpus copy remains on disk",
     )
     coverage = sub.add_parser(
         "reconcile-codex-prompts",
@@ -1459,6 +1491,23 @@ def handle_library(args: argparse.Namespace) -> int:
                 result["publication"] = publish_library(
                     Path(report["generation"]), project_root=args.project_root, store_root=store
                 )
+        elif args.action == "refresh":
+            _require_available_store(store)
+            manifest = (
+                json.loads(args.manifest.read_text(encoding="utf-8"))
+                if args.manifest is not None
+                else load_published_manifest(store)
+            )
+            result = refresh_library(
+                manifest,
+                project_root=args.project_root,
+                store_root=store,
+                progress=_progress,
+                vault_profile=args.vault_profile,
+                prune_retired=args.prune_retired,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 1 if result.get("prune_errors") else 0
         elif args.action == "publish":
             result = publish_library(
                 args.generation, project_root=args.project_root, store_root=store

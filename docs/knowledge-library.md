@@ -23,6 +23,7 @@ Register a private store through the existing `cce corpus-store register` interf
 
 ```sh
 cce library build --manifest /private/library-sources.json --project-root /private/project --store-root /private/store --publish
+cce library refresh --store-root /private/store --project-root /private/project --manifest /private/library-sources.json --prune-retired
 cce library build --manifest /private/library-sources.json --project-root /private/project --store-root /private/store --vault-profile cards
 cce library export-cards --store-root /private/store --out /private/reading/cards --limit-notes 10000
 cce library status --store-root /private/store
@@ -77,6 +78,67 @@ Unavailable stores, unreadable pointers and mounts that disappear during pointer
 lookup report an unavailable-store error. An accessible store with no published
 pointer still reports that no generation has been published. Read paths never
 create a missing store.
+
+### In-place incremental refresh (one corpus copy)
+
+`cce library refresh` updates the published generation's database and derived
+surfaces in place so the device retains one corpus copy instead of staging a
+second SQLite database under `library-all/generations/`:
+
+```sh
+cce library refresh --store-root /private/store --project-root /private/project
+cce library refresh --store-root /private/store --project-root /private/project --manifest /private/library-sources.json --prune-retired
+cce library verify --store-root /private/store --project-root /private/project
+```
+
+- **Manifest and profile defaults.** `--manifest` is optional and defaults to
+  the published generation's recorded `sources.json` (unless that generation was
+  built from a partial `resume_generation` manifest, which requires an explicit
+  complete `--manifest`). `--vault-profile` defaults to preserving the
+  published generation's existing profile (`none`, `cards`, or `full`; a legacy
+  export without reviewed Zettels is also preserved). Legacy exports carrying
+  reviewed Zettels and `v1` (`cce.knowledge-library.v1`) stores are refused before
+  mutating the database.
+- **Single-copy mutation and canonical history.** After verifying custody,
+  bounds, and base snapshot integrity, `refresh` acquires
+  `library-all/publication.lock` exclusively and opens the live
+  `library.sqlite` writable in place. Ingestion uses the same adapters and
+  `reconcile=True` rules as `build`, appending semantic revisions, source
+  objects, snapshots, and observations without deleting prior history or
+  omitted sources. Only changed or previously unindexed records are passed to
+  incremental `index_blocks(uids=...)`.
+- **Reader preservation.** Refresh switches `library.sqlite` to persistent
+  SQLite `WAL` mode. The very first refresh of a rollback-journal generation
+  requires a quiet moment without an active read lock to switch modes; later
+  refreshes and concurrent `mode=ro` readers continue serving the last committed
+  snapshot while writes append. The final `PRAGMA wal_checkpoint(TRUNCATE)` runs
+  with `busy_timeout=0` and records `checkpoint: "deferred"` without stalling if
+  a reader holds an older snapshot. `cce library serve` keys its home-page
+  summary cache by `report.json`'s file identity so counts reload after
+  publication without restarting. (Note that SQLite `mode=ro` connections on a
+  WAL database create or update the `-shm` shared-memory index sidecar mtime
+  while leaving `library.sqlite` untouched; `build_library` resets copied
+  candidates back to rollback-journal mode.)
+- **Interruption and retry.** Each record update commits atomically and clears
+  stale `occurrences` inside the same transaction. `library-all/refresh-state.json`
+  records the active snapshot number, base pointer/hash, phase, and whether
+  derived exports were cleared. Re-running `cce library refresh` recovers
+  pending records (`pending_index_uids`), prunes any orphaned blocks or passage
+  rows (`needs_index_cleanup`), regenerates cleared exports even if no new source
+  rows arrive, and completes idempotently.
+- **Logical verification and snapshot history.** Before export regeneration, the
+  owned reading derivatives of the generation are cleared (keeping receipts,
+  database sidecars, and `history/`) and rewritten in place when evidence or the
+  requested profile changed. Prior snapshot reports are retained in
+  `history/snapshot-N-<hash>.json` (bounded to the 32 most recent snapshots).
+  Because a WAL-mode database remains open across concurrent readers,
+  refreshed reports use `database_verification: "logical"`: `verify_candidate`
+  and `cce library verify` check artifact SHA-256 digests, `verify_export`,
+  database structural integrity, and recomputed `record_fingerprint` and
+  `evidence_fingerprint` values against the live store.
+- **Retired generations.** Pass `--prune-retired` to delete older retired
+  generation directories under `library-all/generations/` after the new
+  snapshot publishes successfully.
 
 ## Browse as a wiki
 

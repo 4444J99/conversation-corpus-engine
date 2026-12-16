@@ -116,6 +116,9 @@ cce archive build --export-root /path/to/ai-exports --project-root /path/to/proj
 cce archive verify --project-root /path/to/project --corpus-store-root /path/to/private-corpus-store
 cce archive search "kubernetes ingress" --provider claude --project-root /path/to/project --corpus-store-root /path/to/private-corpus-store
 cce archive serve --project-root /path/to/project --corpus-store-root /path/to/private-corpus-store
+cce library build --manifest /path/to/library-sources.json --project-root /path/to/project --store-root /path/to/private-corpus-store --publish
+cce library refresh --store-root /path/to/private-corpus-store --project-root /path/to/project --manifest /path/to/library-sources.json --prune-retired
+cce library verify --store-root /path/to/private-corpus-store --project-root /path/to/project
 cce-mcp --project-root /path/to/project --archive-root /path/to/private-corpus-store/archive-all
 ```
 
