@@ -29,7 +29,7 @@ from .archive_model import Conversation, stable_uid
 from .credential_redaction import mask_conversation as mask_credentials_in
 from .library_blocks import split_blocks
 from .library_native import (
-    ANTIGRAVITY_INDEX_ONLY_READER,
+    ANTIGRAVITY_LEGACY_READERS,
     ANTIGRAVITY_TRANSCRIPT_READER,
     OPENCODE_V2_PARTS_READER,
 )
@@ -448,24 +448,17 @@ def _extends_legacy_opencode_body(previous: dict[str, Any], payload: dict[str, A
     return all(any(candidate == message for candidate in remaining) for message in before)
 
 
-def _repairs_antigravity_mirror(previous: dict[str, Any], payload: dict[str, Any]) -> bool:
-    if previous["provenance"].get("reader") != ANTIGRAVITY_INDEX_ONLY_READER:
+def _advances_antigravity_partial(previous: dict[str, Any], payload: dict[str, Any]) -> bool:
+    reader = previous["provenance"].get("reader")
+    if reader not in ANTIGRAVITY_LEGACY_READERS and reader != ANTIGRAVITY_TRANSCRIPT_READER:
         return False
-    if not any(
-        source.get("mirror_coverage") == "transcript_steps"
-        and Path(str(source.get("source_path", ""))).suffix in {".db", ".sqlite", ".sqlite3"}
-        for source in previous["extra"].get("source_observations", [])
-    ):
+    # Publish newly read turns even when coverage has regressed. Earlier readers
+    # could also overstate coverage without losing any rendered messages.
+    before = len(previous["messages"])
+    after = len(payload["messages"])
+    if after < before or (after == before and reader == ANTIGRAVITY_TRANSCRIPT_READER):
         return False
-    if not any(
-        finding.startswith(("uncovered_database_step:", "protobuf_text_recovered_without_schema:"))
-        for finding in payload["extra"].get("findings", [])
-    ):
-        return False
-    # Accept an additive correction of the index-only reader's false full revision.
     # Preserve the order and multiplicity of the previously published messages.
-    if len(payload["messages"]) <= len(previous["messages"]):
-        return False
     remaining = _message_bodies(payload)
     return all(
         any(candidate == message for candidate in remaining)
@@ -745,17 +738,17 @@ class Library:
             # The legacy inline reader called some incomplete bodies full. An
             # additive repair can surface new replies alongside an honest gap.
             downgrade = not _extends_legacy_opencode_body(self.record(uid), payload)
-        repair = (
+        advance_partial = (
             downgrade
             and not observation_only
             and conversation.provider == "antigravity"
             and body_status == "partial"
             and payload["provenance"].get("reader") == ANTIGRAVITY_TRANSCRIPT_READER
-            and _repairs_antigravity_mirror(self.record(uid), payload)
+            and _advances_antigravity_partial(self.record(uid), payload)
         )
         if (
             previous is not None
-            and not repair
+            and not advance_partial
             and (observation_only or downgrade or (reconcile and observed))
         ):
             disposition = (
@@ -840,6 +833,11 @@ class Library:
                 "INSERT OR IGNORE INTO snapshots VALUES (?,?,?,?)",
                 (uid, digest, body_status, "accepted_revision"),
             )
+            if advance_partial and observed:
+                self.connection.execute(
+                    "UPDATE snapshots SET disposition=? WHERE uid=? AND digest=?",
+                    ("accepted_revision", uid, digest),
+                )
             self._observations(uid, observations)
             self._store_capture_summary(payload, digest)
             record_rowid = self.connection.execute(

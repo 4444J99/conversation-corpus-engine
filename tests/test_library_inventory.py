@@ -1981,7 +1981,10 @@ def test_antigravity_inventory_discovers_brain_transcripts(tmp_path):
     )
 
 
-def test_antigravity_symlink_preserves_session_identity_and_checks_chunks_and_gaps(tmp_path):
+@pytest.mark.parametrize("via_census", [False, True])
+def test_antigravity_symlink_preserves_session_identity_and_checks_chunks_and_gaps(
+    tmp_path, via_census
+):
     root = tmp_path / "ag"
     logs = root / "brain" / "session-1" / ".system_generated" / "logs"
     target = jsonl(
@@ -2001,8 +2004,21 @@ def test_antigravity_symlink_preserves_session_identity_and_checks_chunks_and_ga
     )
     assert chunk.is_file()
 
-    run_inventory(tmp_path, antigravity_sources=[root])
-    assert (str(transcript), "transcript", "session-1") in observed(tmp_path, "antigravity")
+    if via_census:
+        census = root / "census.json"
+        census.write_text(
+            json.dumps(
+                {
+                    "root_path": str(root),
+                    "sessions": {"session-1": {"relative_path": str(transcript.relative_to(root))}},
+                }
+            )
+        )
+        run_inventory(tmp_path, antigravity_sources=[census])
+        assert (str(census), "sessions/session-1", "session-1") in observed(tmp_path, "antigravity")
+    else:
+        run_inventory(tmp_path, antigravity_sources=[root])
+        assert (str(transcript), "transcript", "session-1") in observed(tmp_path, "antigravity")
     (item,) = iter_estate(tmp_path / "out" / "session-corpus.db")
     assert item.source_id == "session-1"
     assert item.extra["body_status"] == "partial"

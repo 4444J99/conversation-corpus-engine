@@ -33,8 +33,9 @@ from .archive_model import Conversation, Message, to_iso
 READER = "library-native@1.1.2"
 OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
-ANTIGRAVITY_INDEX_ONLY_READER = "library-native@1.1.5"
-ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.6"
+ANTIGRAVITY_LEGACY_READERS = frozenset({"library-native@1.1.5", "library-native@1.1.6"})
+ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.7"
+_AntigravityBlock = tuple[str, str, str]
 PROVIDERS = {
     "codex": "codex",
     "claude": "claudecode",
@@ -121,7 +122,7 @@ class _Body:
         self.parent: str | None = None
         self.opencode_v2_bodies: dict[tuple[str, str], dict[str, Message]] = defaultdict(dict)
         self.antigravity_transcript_seen = False
-        self.antigravity_coverage: dict[int, Counter[str]] = {}
+        self.antigravity_coverage: dict[int, Counter[_AntigravityBlock]] = {}
 
     def finding(self, code: str, path: Path, detail: str = "") -> None:
         entry = f"{code}:{path}" + (f":{detail}" if detail else "")
@@ -635,13 +636,25 @@ def _cursor(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) 
             body.finding("cursor_message_body_missing", path, str(line))
 
 
+_ANTIGRAVITY_TEXT_KEYS = {"content", "parts", "text", "thinking", "summary", "tool_calls", "error"}
+
+
+def _antigravity_only_text_key(block: dict[str, Any], key: str) -> bool:
+    return block.keys() & _ANTIGRAVITY_TEXT_KEYS == {key}
+
+
 def _antigravity_thinking_supported(value: Any) -> bool:
     return (
         value is None
         or isinstance(value, str)
         or (
             isinstance(value, list)
-            and all(isinstance(part, dict) and isinstance(part.get("text"), str) for part in value)
+            and all(
+                isinstance(part, dict)
+                and isinstance(part.get("text"), str)
+                and _antigravity_only_text_key(part, "text")
+                for part in value
+            )
         )
     )
 
@@ -655,18 +668,24 @@ def _antigravity_content_supported(value: Any) -> bool:
         return False
     kind = value.get("type")
     if kind in ("thinking", "reasoning"):
-        return _antigravity_thinking_supported(
-            value.get("thinking", value.get("text", value.get("summary")))
-        )
+        for key in ("thinking", "text", "summary"):
+            if key in value:
+                return _antigravity_only_text_key(value, key) and _antigravity_thinking_supported(
+                    value[key]
+                )
+        return False
     if kind in ("tool_use", "tool_result", "tool", "functionCall", "functionResponse") or (
         "functionCall" in value or "functionResponse" in value
     ):
         return True
     if isinstance(value.get("text"), str):
-        return True
-    if "parts" in value:
-        return _antigravity_content_supported(value["parts"])
-    return "content" in value and _antigravity_content_supported(value["content"])
+        return _antigravity_only_text_key(value, "text")
+    for key in ("parts", "content"):
+        if key in value:
+            return _antigravity_only_text_key(value, key) and _antigravity_content_supported(
+                value[key]
+            )
+    return False
 
 
 def _native_records(
@@ -675,7 +694,7 @@ def _native_records(
     path: Path,
     body: _Body,
     *,
-    transcript: dict[int, Counter[str]] | None = None,
+    transcript: dict[int, Counter[_AntigravityBlock]] | None = None,
 ) -> None:
     if family == "codex":
         _codex(records, path, body)
@@ -739,7 +758,7 @@ def _native_records(
                 if thinking:
                     observed += body.add(
                         event,
-                        {"type": "thinking", "thinking": record["thinking"]},
+                        {"type": "thinking", "thinking": thinking},
                         "assistant",
                         locator,
                         kind="antigravity-thinking",
@@ -758,7 +777,9 @@ def _native_records(
                     )
                 if transcript is not None:
                     transcript[step] = Counter(
-                        message.text for message in observed if message.text.strip()
+                        (message.role, message.channel, message.text)
+                        for message in observed
+                        if message.text.strip()
                     )
                 if record.get("truncated_fields"):
                     body.finding("transcript_truncated_fields", path, str(step))
@@ -783,7 +804,12 @@ def _native_records(
 
 
 def _census_path(
-    payload: dict[str, Any], native_id: str, object_key: str, path: Path
+    payload: dict[str, Any],
+    native_id: str,
+    object_key: str,
+    path: Path,
+    *,
+    preserve_transcript: bool = False,
 ) -> Path | None:
     selected: Any = payload
     try:
@@ -817,9 +843,17 @@ def _census_path(
         return None
     candidate = Path(value).expanduser()
     root = Path(payload.get("root_path") or path.parent).expanduser()
-    resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+    candidate = candidate if candidate.is_absolute() else root / candidate
+    try:
+        resolved = candidate.resolve()
+    except RuntimeError as exc:
+        raise ValueError("census_path_unresolvable") from exc
     if not resolved.is_relative_to(root.resolve()):
         raise ValueError("census_path_escape")
+    if preserve_transcript and candidate.name == "transcript_full.jsonl":
+        if not candidate.parent.resolve().is_relative_to(root.resolve()):
+            raise ValueError("census_path_escape")
+        return candidate.absolute()
     return resolved
 
 
@@ -897,6 +931,20 @@ def _protobuf_strings(data: bytes, path: str = "", depth: int = 0) -> Iterator[t
             character.isprintable() or character in "\t\r\n" for character in text
         ):
             yield path, text
+
+
+def _protobuf_mirror_text_accounted_for(data: bytes, leaves: list[tuple[str, str]]) -> bool:
+    """Require a direct text match for every nonempty field of an untyped wire row.
+
+    A byte string with valid wire framing might be nested data or text containing
+    control characters. Recover its printable leaves for display, but keep the finding.
+    """
+    fields = [(path, value) for path, value in (_wire_fields(data) or []) if value]
+    return (
+        bool(fields)
+        and fields == [(path, text.encode("utf-8")) for path, text in leaves]
+        and all(_wire_fields(value) is None for _, value in fields)
+    )
 
 
 def _opencode_v2(rows: Iterator[dict[str, Any]], path: Path, body: _Body) -> None:
@@ -1181,19 +1229,36 @@ def _antigravity_database(
                 body.finding("identity_mismatch", path)
                 return
 
-        def covered(index: Any, texts: Iterator[str]) -> bool:
-            available = remaining.get(index, Counter())
-            required = Counter(texts)
-            if not required or not all(available[text] >= n for text, n in required.items()):
+        remaining = (
+            {idx: blocks.copy() for idx, blocks in coverage.items()}
+            if ids == {body.native_id}
+            else {}
+        )
+
+        def covered(index: int, blocks: Iterator[_AntigravityBlock]) -> bool:
+            available = remaining.get(index)
+            required = Counter(blocks)
+            if available is None or not required or not required <= available:
                 return False
             available.subtract(required)
             return True
 
-        remaining = (
-            {idx: texts.copy() for idx, texts in coverage.items()}
-            if ids == {body.native_id}
-            else {}
-        )
+        def covered_wire_text(index: int, leaves: list[tuple[str, str]]) -> bool:
+            available = remaining.get(index)
+            if available is None:
+                return False
+            required = Counter(text for _, text in leaves)
+            consumed: Counter[_AntigravityBlock] = Counter()
+            for block, count in available.items():
+                text = block[2]
+                matched = min(count, required[text])
+                consumed[block] = matched
+                required[text] -= matched
+            if required.total():
+                return False
+            available.subtract(consumed)
+            return True
+
         saw_row = False
         for row in rows("SELECT idx,step_payload FROM steps ORDER BY idx"):
             saw_row = True
@@ -1206,7 +1271,12 @@ def _antigravity_database(
                 payload = json.loads(value)
             except (ValueError, TypeError, UnicodeDecodeError):
                 leaves = list(_protobuf_strings(value)) if isinstance(value, bytes) else []
-                if valid_idx and covered(idx, (text for _, text in leaves)):
+                if (
+                    valid_idx
+                    and isinstance(value, bytes)
+                    and _protobuf_mirror_text_accounted_for(value, leaves)
+                    and covered_wire_text(idx, leaves)
+                ):
                     continue
                 for field_path, text in leaves:
                     for recovered in body.add(
@@ -1239,7 +1309,10 @@ def _antigravity_database(
             if (
                 valid_idx
                 and supported
-                and covered(idx, (text for _, _, text, _ in _blocks(content, role)))
+                and covered(
+                    idx,
+                    ((role, channel, text) for role, channel, text, _ in _blocks(content, role)),
+                )
             ):
                 continue
             if body.antigravity_transcript_seen:
@@ -1285,7 +1358,13 @@ def _antigravity_chunks(path: Path, raw: bytes, body: _Body, observation: dict[s
         return raw
     if not chunks:
         return raw
-    if any(not chunk.resolve().is_relative_to(path.parent.resolve()) for chunk in chunks):
+    try:
+        logs = path.parent.resolve(strict=True)
+        targets = [chunk.resolve(strict=True) for chunk in chunks]
+    except (OSError, RuntimeError):
+        body.finding("transcript_chunk_unreadable", path)
+        return raw
+    if any(not target.is_relative_to(logs) for target in targets):
         body.finding("transcript_chunk_path_escape", path)
         return raw
     if any(not chunk.is_file() for chunk in chunks):
@@ -1434,7 +1513,13 @@ def _read_source(
                 or object_key.startswith("sessions/")
                 or "/sessions/" in object_key
             ):
-                resolved = _census_path(payload, body.native_id, object_key, path)
+                resolved = _census_path(
+                    payload,
+                    body.native_id,
+                    object_key,
+                    path,
+                    preserve_transcript=family == "antigravity",
+                )
                 if resolved:
                     _read_source(resolved, family, body, depth=depth + 1)
                 else:
@@ -1515,7 +1600,9 @@ def iter_estate(
             if family == "antigravity":
                 declared.sort(
                     key=lambda item: (
-                        item[1] != "transcript" and Path(item[0]).name != "transcript_full.jsonl"
+                        item[1] != "transcript"
+                        and "sessions/" not in item[1]
+                        and Path(item[0]).name != "transcript_full.jsonl"
                     )
                 )
             for source, key in declared:

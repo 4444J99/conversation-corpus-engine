@@ -1028,11 +1028,62 @@ def test_antigravity_keeps_uncovered_database_text(
     assert any(entry.startswith(finding + ":") for entry in item.extra["findings"])
 
 
+def _wire_text(field: int, value: bytes) -> bytes:
+    return bytes((field << 3 | 2, len(value))) + value
+
+
+@pytest.mark.parametrize(
+    "opaque",
+    [
+        "price five".encode(),
+        b"\x1b[31merror",
+        "👨‍👩".encode(),
+        "\ufeffbody".encode(),
+        "wide　space".encode(),
+        b"null\x00byte",
+        b"form\x0cfeed",
+        b"not utf-8\xff",
+        _wire_text(1, b"answer"),
+        b"\x08\x01",  # valid scalar wire framing
+        None,  # exercise the recursion bound
+    ],
+)
+def test_antigravity_matching_protobuf_leaf_cannot_hide_opaque_sibling(tmp_path, opaque):
+    if opaque is None:
+        opaque = b"unknown"
+        for _ in range(17):
+            opaque = _wire_text(1, opaque)
+    item = _ag_fixture(tmp_path, db_payload=_wire_text(1, b"answer") + _wire_text(2, opaque))
+    assert item.extra["body_status"] == "partial"
+    assert any(
+        f.startswith("protobuf_text_recovered_without_schema:") for f in item.extra["findings"]
+    )
+    assert any(m.meta.get("source_encoding") == "protobuf-wire" for m in item.messages)
+
+
+@pytest.mark.parametrize("role", ["assistant", "user"])
+def test_antigravity_json_mirror_requires_matching_role_and_channel(tmp_path, role):
+    item = _ag_fixture(tmp_path, db_payload=json.dumps({"role": role, "content": "answer"}))
+    channels = {(m.role, m.channel) for m in item.messages if m.text == "answer"}
+    if role == "user":
+        assert item.extra["body_status"] == "partial"
+        assert channels == {("assistant", "reply"), ("user", "typed")}
+    else:
+        assert item.extra["body_status"] == "full"
+        assert channels == {("assistant", "reply")}
+        assert [m.text for m in item.messages].count("answer") == 1
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
         ("content", ["answer", {"unsupported": "additional output"}]),
         ("thinking", {"opaque": "reasoning"}),
+        ("content", {"text": "answer", "content": "another block"}),
+        ("content", {"text": "answer", "parts": [{"text": "another block"}]}),
+        ("content", {"parts": ["answer"], "content": "another block"}),
+        ("content", ["answer", {"type": "thinking", "content": "another block"}]),
+        ("thinking", [{"text": "reasoning", "content": "another block"}]),
     ],
 )
 def test_antigravity_unrecognized_shapes_are_partial(tmp_path, field, value):
@@ -1042,7 +1093,7 @@ def test_antigravity_unrecognized_shapes_are_partial(tmp_path, field, value):
     assert any(m.text == "answer" for m in item.messages)
 
 
-@pytest.mark.parametrize("chunk_failure", ["unreadable", "fifo"])
+@pytest.mark.parametrize("chunk_failure", ["unreadable", "fifo", "symlink_loop"])
 def test_antigravity_chunk_failure_keeps_main_text(tmp_path, monkeypatch, chunk_failure):
     transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
     transcript.parent.mkdir(parents=True)
@@ -1052,6 +1103,9 @@ def test_antigravity_chunk_failure_keeps_main_text(tmp_path, monkeypatch, chunk_
     if chunk_failure == "fifo":
         os.mkfifo(chunks / "00000000.jsonl")
         finding = "transcript_chunk_not_regular_file"
+    elif chunk_failure == "symlink_loop":
+        (chunks / "00000000.jsonl").symlink_to("00000000.jsonl")
+        finding = "transcript_chunk_unreadable"
     else:
         original = Path.iterdir
 
@@ -1069,15 +1123,23 @@ def test_antigravity_chunk_failure_keeps_main_text(tmp_path, monkeypatch, chunk_
     assert any(f.startswith(finding + ":") for f in item.extra["findings"])
 
 
-def test_antigravity_corrected_partial_replaces_legacy_false_full(tmp_path):
-    fixed = _ag_fixture(tmp_path, db_payload='{"role":"assistant","content":"database only"}')
+@pytest.mark.parametrize("legacy_reader", ["library-native@1.1.5", "library-native@1.1.6"])
+def test_antigravity_corrected_partial_replaces_legacy_false_full(tmp_path, legacy_reader):
+    db_payload = (
+        '{"role":"assistant","content":"database only"}'
+        if legacy_reader == "library-native@1.1.5"
+        else '{"role":"user","content":"answer"}'
+    )
+    fixed = _ag_fixture(tmp_path, db_payload=db_payload)
     legacy = deepcopy(fixed)
-    legacy.provenance["reader"] = "library-native@1.1.5"
+    legacy.provenance["reader"] = legacy_reader
     legacy.extra.update(body_status="full", findings=[])
-    legacy.messages = [m for m in legacy.messages if m.text != "database only"]
+    removed = legacy.messages.pop()
     for source in legacy.extra["source_observations"]:
         if source["source_path"].endswith(".db"):
-            source["mirror_coverage"] = "transcript_steps"
+            source["mirror_coverage"] = (
+                "transcript_steps" if legacy_reader == "library-native@1.1.5" else "transcript_text"
+            )
     with Library.create(tmp_path / "library.sqlite") as library:
         first = library.put(legacy)
         shorter = deepcopy(fixed)
@@ -1086,10 +1148,30 @@ def test_antigravity_corrected_partial_replaces_legacy_false_full(tmp_path):
         library.put(fixed, observation_only=True)
         second = library.put(fixed, reconcile=True)
         assert second["changed"]
+        assert (
+            next(
+                snap
+                for snap in library.snapshots(first["uid"])
+                if snap["digest"] == second["digest"]
+            )["disposition"]
+            == "accepted_revision"
+        )
         current = library.record(first["uid"])
         assert current["extra"]["body_status"] == "partial"
-        assert current["messages"][-1]["text"] == "database only"
+        assert current["messages"][-1]["text"] == removed.text
+        assert current["messages"][-1]["role"] == removed.role
         assert not library.put(fixed, reconcile=True)["changed"]
+
+
+def test_antigravity_new_reader_corrects_false_full_even_without_new_messages(tmp_path):
+    fixed = _ag_fixture(tmp_path, last_step={"thinking": {"content": "unknown"}})
+    legacy = deepcopy(fixed)
+    legacy.provenance["reader"] = "library-native@1.1.6"
+    legacy.extra.update(body_status="full", findings=[])
+    with Library.create(tmp_path / "library.sqlite") as library:
+        library.put(legacy)
+        assert library.put(fixed, reconcile=True)["changed"]
+        assert library.record(fixed.uid)["extra"]["body_status"] == "partial"
 
 
 @pytest.mark.parametrize(
