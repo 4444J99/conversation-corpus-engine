@@ -1979,3 +1979,35 @@ def test_antigravity_inventory_discovers_brain_transcripts(tmp_path):
         o[0] == str(transcript.resolve()) and o[1] == "transcript"
         for o in observed(tmp_path, "antigravity")
     )
+
+
+def test_antigravity_symlink_preserves_session_identity_and_checks_chunks_and_gaps(tmp_path):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    target = jsonl(
+        logs / "saved-copy.jsonl",
+        [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "first"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "third"},
+        ],
+    )
+    transcript = logs / "transcript_full.jsonl"
+    transcript.symlink_to(target.name)
+    chunk = jsonl(
+        logs / "chunks" / "transcript_full" / "00000000.jsonl",
+        [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "different"},
+        ],
+    )
+    assert chunk.is_file()
+
+    run_inventory(tmp_path, antigravity_sources=[root])
+    assert (str(transcript), "transcript", "session-1") in observed(tmp_path, "antigravity")
+    (item,) = iter_estate(tmp_path / "out" / "session-corpus.db")
+    assert item.source_id == "session-1"
+    assert item.extra["body_status"] == "partial"
+    assert [m.text for m in item.messages] == ["first", "third"]
+    assert {f.split(":", 1)[0] for f in item.extra["findings"]} == {
+        "transcript_missing_steps",
+        "transcript_chunk_mismatch",
+    }

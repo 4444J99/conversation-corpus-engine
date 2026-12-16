@@ -13,14 +13,16 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
 import zlib
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from itertools import chain, groupby
 from pathlib import Path
@@ -31,7 +33,8 @@ from .archive_model import Conversation, Message, to_iso
 READER = "library-native@1.1.2"
 OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
-ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.5"
+ANTIGRAVITY_INDEX_ONLY_READER = "library-native@1.1.5"
+ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.6"
 PROVIDERS = {
     "codex": "codex",
     "claude": "claudecode",
@@ -117,7 +120,8 @@ class _Body:
         self.read_paths: set[str] = set()
         self.parent: str | None = None
         self.opencode_v2_bodies: dict[tuple[str, str], dict[str, Message]] = defaultdict(dict)
-        self.antigravity_steps: set[int] | None = None
+        self.antigravity_transcript_seen = False
+        self.antigravity_coverage: dict[int, Counter[str]] = {}
 
     def finding(self, code: str, path: Path, detail: str = "") -> None:
         entry = f"{code}:{path}" + (f":{detail}" if detail else "")
@@ -196,9 +200,19 @@ class _Body:
 def read_native_source_bytes(path: Path, limit: int) -> tuple[bytes, str]:
     """Return bounded decompressed bytes and the digest of the original file."""
     before = path.stat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("source_not_regular_file")
     if before.st_size > limit:
         raise ValueError("source_too_large")
-    with path.open("rb") as handle:
+    # A source can change type between discovery and open. Never wait for a FIFO writer.
+    with open(
+        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)
+    ) as handle:  # noqa: PTH123
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("source_not_regular_file")
+        if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+            raise ValueError("source_changed_during_read")
         raw = handle.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("source_too_large")
@@ -233,7 +247,12 @@ def read_native_source_bytes(path: Path, limit: int) -> tuple[bytes, str]:
     if len(raw) > limit:
         raise ValueError("source_too_large")
     after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+    ):
         raise ValueError("source_changed_during_read")
     return raw, digest
 
@@ -616,8 +635,47 @@ def _cursor(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) 
             body.finding("cursor_message_body_missing", path, str(line))
 
 
+def _antigravity_thinking_supported(value: Any) -> bool:
+    return (
+        value is None
+        or isinstance(value, str)
+        or (
+            isinstance(value, list)
+            and all(isinstance(part, dict) and isinstance(part.get("text"), str) for part in value)
+        )
+    )
+
+
+def _antigravity_content_supported(value: Any) -> bool:
+    if value is None or isinstance(value, str):
+        return True
+    if isinstance(value, list):
+        return all(_antigravity_content_supported(part) for part in value)
+    if not isinstance(value, dict):
+        return False
+    kind = value.get("type")
+    if kind in ("thinking", "reasoning"):
+        return _antigravity_thinking_supported(
+            value.get("thinking", value.get("text", value.get("summary")))
+        )
+    if kind in ("tool_use", "tool_result", "tool", "functionCall", "functionResponse") or (
+        "functionCall" in value or "functionResponse" in value
+    ):
+        return True
+    if isinstance(value.get("text"), str):
+        return True
+    if "parts" in value:
+        return _antigravity_content_supported(value["parts"])
+    return "content" in value and _antigravity_content_supported(value["content"])
+
+
 def _native_records(
-    family: str, records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body
+    family: str,
+    records: list[tuple[int, dict[str, Any]]],
+    path: Path,
+    body: _Body,
+    *,
+    transcript: dict[int, Counter[str]] | None = None,
 ) -> None:
     if family == "codex":
         _codex(records, path, body)
@@ -638,10 +696,8 @@ def _native_records(
                 if not isinstance(step, int) or isinstance(step, bool) or step < 0:
                     body.finding("invalid_transcript_step", path, str(line))
                     continue
-                if body.antigravity_steps is not None:
-                    if step in body.antigravity_steps:
-                        body.finding("transcript_duplicate_step", path, str(step))
-                    body.antigravity_steps.add(step)
+                if transcript is not None and step in transcript:
+                    body.finding("transcript_duplicate_step", path, str(step))
                 kind = record.get("type")
                 if kind not in {
                     "USER_INPUT",
@@ -664,9 +720,24 @@ def _native_records(
                     else "system"
                 )
                 event = {"id": f"step-{step}", "timestamp": record.get("created_at")}
-                body.add(event, record.get("content"), role, locator, kind="antigravity-content")
-                if record.get("thinking"):
-                    body.add(
+                content = record.get("content")
+                thinking = record.get("thinking")
+                if not _antigravity_content_supported(content):
+                    body.finding("unsupported_transcript_content", path, str(step))
+                observed = body.add(event, content, role, locator, kind="antigravity-content")
+                if not _antigravity_thinking_supported(thinking):
+                    body.finding("unsupported_transcript_thinking", path, str(step))
+                    thinking = (
+                        [
+                            part
+                            for part in thinking
+                            if isinstance(part, dict) and isinstance(part.get("text"), str)
+                        ]
+                        if isinstance(thinking, list)
+                        else None
+                    )
+                if thinking:
+                    observed += body.add(
                         event,
                         {"type": "thinking", "thinking": record["thinking"]},
                         "assistant",
@@ -674,7 +745,7 @@ def _native_records(
                         kind="antigravity-thinking",
                     )
                 if record.get("tool_calls"):
-                    body.add(
+                    observed += body.add(
                         event,
                         {"type": "tool_use", "calls": record["tool_calls"]},
                         "tool",
@@ -682,8 +753,12 @@ def _native_records(
                         kind="antigravity-calls",
                     )
                 if record.get("error"):
-                    body.add(
+                    observed += body.add(
                         event, str(record["error"]), "system", locator, kind="antigravity-error"
+                    )
+                if transcript is not None:
+                    transcript[step] = Counter(
+                        message.text for message in observed if message.text.strip()
                     )
                 if record.get("truncated_fields"):
                     body.finding("transcript_truncated_fields", path, str(step))
@@ -972,8 +1047,6 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        if family == "antigravity":
-            observation["_transcript_covered"] = _antigravity_database_covered(connection, body)
         if family == "codex" and "threads" in tables:
             observation["content_role"] = "native-metadata"
             for row in rows("SELECT id,rollout_path FROM threads WHERE id=?", (body.native_id,)):
@@ -1077,68 +1150,7 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
             if not ({"message", "session_message"} & tables):
                 body.finding("unsupported_database_schema", path)
         elif family == "antigravity":
-            if "steps" in tables:
-                if "trajectory_meta" in tables:
-                    columns = {
-                        r[1] for r in connection.execute("PRAGMA table_info(trajectory_meta)")
-                    }
-                    identity_column = "cascade_id" if "cascade_id" in columns else "trajectory_id"
-                    ids = {
-                        str(r[0])
-                        for r in connection.execute(
-                            f"SELECT {identity_column} FROM trajectory_meta LIMIT 10"
-                        )
-                    }
-                    if ids and body.native_id not in ids:
-                        body.finding("identity_mismatch", path)
-                        return
-                for row in rows("SELECT idx,step_payload FROM steps ORDER BY idx"):
-                    value = row["step_payload"]
-                    try:
-                        payload = json.loads(value)
-                    except (ValueError, TypeError, UnicodeDecodeError):
-                        recovered = False
-                        if isinstance(value, bytes):
-                            for field_path, text in _protobuf_strings(value):
-                                recovered = True
-                                recovered_messages = body.add(
-                                    {"id": f"step-{row['idx']}-{field_path}"},
-                                    text,
-                                    "system",
-                                    f"{path}#steps/{row['idx']}/wire/{field_path}",
-                                    kind="protobuf-leaf",
-                                )
-                                for recovered_message in recovered_messages:
-                                    recovered_message.meta.update(
-                                        {
-                                            "source_encoding": "protobuf-wire",
-                                            "protobuf_field_path": field_path,
-                                            "semantic_role": "unknown",
-                                        }
-                                    )
-                        body.finding(
-                            "protobuf_text_recovered_without_schema"
-                            if recovered
-                            else "unsupported_binary_step_payload",
-                            path,
-                        )
-                        continue
-                    if isinstance(payload, dict):
-                        body.add(
-                            {"id": f"step-{row['idx']}"},
-                            payload.get("content", payload.get("text", "")),
-                            _role(payload.get("role")),
-                            f"{path}#steps/{row['idx']}",
-                        )
-            elif "conversation_summaries" in tables:
-                for _ in rows(
-                    "SELECT conversation_id,title,preview,step_count,last_modified_time,parent_conversation_id FROM conversation_summaries WHERE conversation_id=?",
-                    (body.native_id,),
-                ):
-                    pass
-                body.finding("summary_metadata_only", path)
-            else:
-                body.finding("unsupported_database_schema", path)
+            _antigravity_database(connection, tables, rows, path, body, observation)
         else:
             body.finding("unsupported_database_provider", path, family)
         observation["sha256"] = selected_digest.hexdigest()
@@ -1147,37 +1159,162 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
         connection.close()
 
 
-def _antigravity_database_covered(connection: sqlite3.Connection, body: _Body) -> bool:
-    steps = body.antigravity_steps
-    if body.findings or not steps or min(steps) != 0 or len(steps) != max(steps) + 1:
-        return False
-    try:
-        tables = {
-            row[0]
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        if "steps" in tables and "trajectory_meta" in tables:
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(trajectory_meta)")}
+def _antigravity_database(
+    connection: sqlite3.Connection,
+    tables: set[str],
+    rows: Callable[..., Iterator[dict[str, Any]]],
+    path: Path,
+    body: _Body,
+    observation: dict[str, Any],
+) -> None:
+    coverage = body.antigravity_coverage if not body.findings else {}
+    before_findings = len(body.findings)
+    if "steps" in tables:
+        ids = set()
+        if "trajectory_meta" in tables:
+            columns = {r[1] for r in connection.execute("PRAGMA table_info(trajectory_meta)")}
             identity = "cascade_id" if "cascade_id" in columns else "trajectory_id"
             ids = {
-                str(row[0])
-                for row in connection.execute(f'SELECT "{identity}" FROM trajectory_meta')
+                str(r[0]) for r in connection.execute(f'SELECT "{identity}" FROM trajectory_meta')
             }
-            maximum = connection.execute("SELECT max(idx) FROM steps").fetchone()[0]
-            return (
-                ids == {body.native_id} and isinstance(maximum, int) and 0 <= maximum <= max(steps)
-            )
-        if "conversation_summaries" in tables:
-            rows = connection.execute(
-                "SELECT step_count FROM conversation_summaries WHERE conversation_id=?",
+            if ids and body.native_id not in ids:
+                body.finding("identity_mismatch", path)
+                return
+
+        def covered(index: Any, texts: Iterator[str]) -> bool:
+            available = remaining.get(index, Counter())
+            required = Counter(texts)
+            if not required or not all(available[text] >= n for text, n in required.items()):
+                return False
+            available.subtract(required)
+            return True
+
+        remaining = (
+            {idx: texts.copy() for idx, texts in coverage.items()}
+            if ids == {body.native_id}
+            else {}
+        )
+        saw_row = False
+        for row in rows("SELECT idx,step_payload FROM steps ORDER BY idx"):
+            saw_row = True
+            idx = row["idx"]
+            valid_idx = isinstance(idx, int) and idx >= 0
+            if not valid_idx:
+                body.finding("invalid_database_step_index", path)
+            value = row["step_payload"]
+            try:
+                payload = json.loads(value)
+            except (ValueError, TypeError, UnicodeDecodeError):
+                leaves = list(_protobuf_strings(value)) if isinstance(value, bytes) else []
+                if valid_idx and covered(idx, (text for _, text in leaves)):
+                    continue
+                for field_path, text in leaves:
+                    for recovered in body.add(
+                        {"id": f"step-{idx}-{field_path}"},
+                        text,
+                        "system",
+                        f"{path}#steps/{idx}/wire/{field_path}",
+                        kind="protobuf-leaf",
+                    ):
+                        recovered.meta.update(
+                            source_encoding="protobuf-wire",
+                            protobuf_field_path=field_path,
+                            semantic_role="unknown",
+                        )
+                body.finding(
+                    "protobuf_text_recovered_without_schema"
+                    if leaves
+                    else "unsupported_binary_step_payload",
+                    path,
+                )
+                continue
+            if not isinstance(payload, dict):
+                body.finding("unsupported_database_step_payload", path)
+                continue
+            content = payload.get("content", payload.get("text", ""))
+            role = _role(payload.get("role"))
+            supported = _antigravity_content_supported(content)
+            if not supported:
+                body.finding("unsupported_database_step_content", path)
+            if (
+                valid_idx
+                and supported
+                and covered(idx, (text for _, _, text, _ in _blocks(content, role)))
+            ):
+                continue
+            if body.antigravity_transcript_seen:
+                body.finding("uncovered_database_step", path, str(idx))
+            body.add({"id": f"step-{idx}"}, content, role, f"{path}#steps/{idx}")
+        if saw_row and remaining and len(body.findings) == before_findings:
+            observation["mirror_coverage"] = "transcript_text"
+    elif "conversation_summaries" in tables:
+        counts = [
+            row["step_count"]
+            for row in rows(
+                "SELECT conversation_id,title,preview,step_count,last_modified_time,parent_conversation_id FROM conversation_summaries WHERE conversation_id=?",
                 (body.native_id,),
-            ).fetchall()
-            return bool(rows) and all(
-                isinstance(row[0], int) and 0 <= row[0] <= max(steps) + 1 for row in rows
             )
-    except (sqlite3.Error, OSError, ValueError):
-        pass
-    return False
+        ]
+        if (
+            coverage
+            and counts
+            and all(isinstance(n, int) and 0 <= n <= len(coverage) for n in counts)
+        ):
+            if len(body.findings) == before_findings:
+                observation["mirror_coverage"] = "transcript_steps"
+        else:
+            body.finding("summary_metadata_only", path)
+    else:
+        body.finding("unsupported_database_schema", path)
+
+
+def _antigravity_chunks(path: Path, raw: bytes, body: _Body, observation: dict[str, Any]) -> bytes:
+    chunk_dir = path.parent / "chunks" / "transcript_full"
+    try:
+        chunks = sorted(
+            child
+            for child in chunk_dir.iterdir()
+            if child.suffix == ".jsonl" and not child.name.startswith("._")
+        )
+    except FileNotFoundError:
+        if chunk_dir.is_symlink():
+            body.finding("transcript_chunk_directory_unreadable", path)
+        return raw
+    except OSError:
+        body.finding("transcript_chunk_directory_unreadable", path)
+        return raw
+    if not chunks:
+        return raw
+    if any(not chunk.resolve().is_relative_to(path.parent.resolve()) for chunk in chunks):
+        body.finding("transcript_chunk_path_escape", path)
+        return raw
+    if any(not chunk.is_file() for chunk in chunks):
+        body.finding("transcript_chunk_not_regular_file", path)
+        return raw
+    if any(not chunk.stem.isascii() or not chunk.stem.isdecimal() for chunk in chunks) or [
+        int(chunk.stem) for chunk in chunks
+    ] != list(range(len(chunks))):
+        body.finding("transcript_chunk_sequence", path)
+    try:
+        joined = bytearray()
+        for chunk in chunks:
+            joined.extend(read_native_source_bytes(chunk, body.limit - len(joined))[0])
+    except (OSError, ValueError):
+        body.finding("transcript_chunk_unreadable", path)
+        return raw
+    if joined == raw:
+        observation["chunks_match"] = True
+    elif joined.startswith(raw):
+        observation.update(
+            chunks_extended=True,
+            sha256=hashlib.sha256(joined).hexdigest(),
+            hash_scope="ordered-chunk-bytes",
+            size_bytes=len(joined),
+        )
+        return bytes(joined)
+    else:
+        body.finding("transcript_chunk_mismatch", path)
+    return raw
 
 
 def _read_source(
@@ -1237,24 +1374,7 @@ def _read_source(
             body.finding("source_missing", path)
             return
         if path.suffix in {".db", ".sqlite", ".sqlite3"}:
-            before_messages, before_findings = len(body.messages), len(body.findings)
-            before_seen = body.seen.copy() if family == "antigravity" else {}
-            before_versions = body.versions.copy() if family == "antigravity" else {}
-            try:
-                _database(path, family, body, observation)
-            finally:
-                covered = observation.pop("_transcript_covered", False)
-            allowed = {
-                "summary_metadata_only",
-                "protobuf_text_recovered_without_schema",
-                "unsupported_binary_step_payload",
-            }
-            new_findings = body.findings[before_findings:]
-            if covered and all(f.split(":", 1)[0] in allowed for f in new_findings):
-                del body.messages[before_messages:]
-                del body.findings[before_findings:]
-                body.seen, body.versions = before_seen, before_versions
-                observation["mirror_coverage"] = "transcript_steps"
+            _database(path, family, body, observation)
             return
         base_suffix = path.with_suffix("").suffix if path.suffix in {".gz", ".zst"} else path.suffix
         if base_suffix not in {".json", ".jsonl"} and not (
@@ -1262,46 +1382,28 @@ def _read_source(
         ):
             body.finding("unsupported_source_format", path)
             return
+        transcript = None
+        before_findings = len(body.findings)
+        if family == "antigravity" and (
+            path.name == "transcript_full.jsonl" or object_key == "transcript"
+        ):
+            body.antigravity_transcript_seen = True
+            transcript = {}
+            if (
+                path.name != "transcript_full.jsonl"
+                or path.parent.name != "logs"
+                or path.parent.parent.name != ".system_generated"
+                or path.parent.parent.parent.name != body.native_id
+            ):
+                body.finding("transcript_identity_unverified", path)
+            elif not path.resolve().is_relative_to(path.parent.resolve()):
+                body.finding("transcript_path_escape", path)
+                return
         raw, digest = read_native_source_bytes(path, body.limit)
         observation.update(sha256=digest, hash_scope="source-file", size_bytes=path.stat().st_size)
-        is_transcript = (
-            family == "antigravity"
-            and path.name == "transcript_full.jsonl"
-            and path.parent.parent.name == ".system_generated"
-            and path.parent.parent.parent.name == body.native_id
-        )
-        if is_transcript:
-            body.antigravity_steps = set()
-            chunk_dir = path.parent / "chunks" / "transcript_full"
-            if chunk_dir.is_dir():
-                chunks = sorted(chunk_dir.glob("*.jsonl"))
-                if any(not c.resolve().is_relative_to(path.parent.resolve()) for c in chunks):
-                    body.finding("transcript_chunk_path_escape", path)
-                elif chunks:
-                    if any(not c.stem.isdecimal() for c in chunks) or [
-                        int(c.stem) for c in chunks if c.stem.isdecimal()
-                    ] != list(range(len(chunks))):
-                        body.finding("transcript_chunk_sequence", path)
-                    if sum(c.stat().st_size for c in chunks) > body.limit:
-                        raise ValueError("source_too_large")
-                    parts = [read_native_source_bytes(c, body.limit)[0] for c in chunks]
-                    joined = b"".join(parts)
-                    if len(joined) > body.limit:
-                        raise ValueError("source_too_large")
-                    if joined == raw:
-                        observation["chunks_match"] = True
-                    elif joined.startswith(raw):
-                        raw = joined
-                        observation["chunks_extended"] = True
-                        observation.update(
-                            sha256=hashlib.sha256(joined).hexdigest(),
-                            hash_scope="ordered-chunk-bytes",
-                            size_bytes=len(joined),
-                        )
-                    else:
-                        body.finding("transcript_chunk_mismatch", path)
+        if transcript is not None:
+            raw = _antigravity_chunks(path, raw, body, observation)
         text = raw.decode("utf-8")
-        base_suffix = path.with_suffix("").suffix if path.suffix in {".gz", ".zst"} else path.suffix
         if base_suffix == ".jsonl":
             records = []
             for number, line in enumerate(text.splitlines(), 1):
@@ -1315,18 +1417,16 @@ def _read_source(
                         body.finding("invalid_record_shape", path, str(number))
                 except json.JSONDecodeError:
                     body.finding("invalid_json", path, str(number))
-            _native_records(family, records, path, body)
-            if is_transcript and any("step_index" not in record for _, record in records):
-                body.finding("transcript_missing_step_index", path)
-            if (
-                is_transcript
-                and body.antigravity_steps
-                and (
-                    min(body.antigravity_steps) != 0
-                    or len(body.antigravity_steps) != max(body.antigravity_steps) + 1
-                )
-            ):
-                body.finding("transcript_missing_steps", path)
+            _native_records(family, records, path, body, transcript=transcript)
+            if transcript is not None:
+                if any("step_index" not in record for _, record in records):
+                    body.finding("transcript_missing_step_index", path)
+                if not transcript or min(transcript) != 0 or len(transcript) != max(transcript) + 1:
+                    body.finding("transcript_missing_steps", path)
+                if len(body.findings) == before_findings:
+                    for step, texts in transcript.items():
+                        combined = body.antigravity_coverage.setdefault(step, Counter())
+                        combined |= texts
         elif base_suffix == ".json":
             payload = json.loads(text)
             if isinstance(payload, dict) and (
@@ -1413,7 +1513,11 @@ def iter_estate(
             if custody and not any(path == custody for path, _ in declared):
                 declared = [(custody, "custody_path"), *declared]
             if family == "antigravity":
-                declared.sort(key=lambda item: Path(item[0]).name != "transcript_full.jsonl")
+                declared.sort(
+                    key=lambda item: (
+                        item[1] != "transcript" and Path(item[0]).name != "transcript_full.jsonl"
+                    )
+                )
             for source, key in declared:
                 _read_source(Path(source).expanduser(), family, body, str(key))
             if body.opencode_v2_bodies:

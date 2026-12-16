@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import sqlite3
 from copy import deepcopy
 from dataclasses import replace
@@ -890,7 +891,17 @@ def test_codex_later_matching_header_cannot_override_wrong_primary(tmp_path):
     assert any("identity_mismatch" in f for f in item.extra["findings"])
 
 
-def _ag_fixture(tmp_path, *, db_max=2, summary_count=3, truncated=False, gap=False):
+def _ag_fixture(
+    tmp_path,
+    *,
+    db_max=2,
+    db_payload=b"\x0a\x06answer",
+    summary_count=3,
+    truncated=False,
+    gap=False,
+    shorter_copy=False,
+    last_step=None,
+):
     root = tmp_path / "ag"
     transcript = root / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
     transcript.parent.mkdir(parents=True)
@@ -907,6 +918,8 @@ def _ag_fixture(tmp_path, *, db_max=2, summary_count=3, truncated=False, gap=Fal
             "truncated_fields": ["content"] if truncated else [],
         },
     ]
+    if last_step is not None:
+        records[-1].update(last_step)
     if gap:
         records.pop(1)
     raw = b"".join((json.dumps(r) + "\n").encode() for r in records)
@@ -923,7 +936,7 @@ def _ag_fixture(tmp_path, *, db_max=2, summary_count=3, truncated=False, gap=Fal
             "INSERT INTO trajectory_meta VALUES ('sid');"
             "CREATE TABLE steps (idx INTEGER, step_payload BLOB);"
         )
-        connection.execute("INSERT INTO steps VALUES (?, ?)", (db_max, b"\x0a\x04text"))
+        connection.execute("INSERT INTO steps VALUES (?, ?)", (db_max, db_payload))
     summary = root / "conversation_summaries.db"
     with sqlite3.connect(summary) as connection:
         connection.execute(
@@ -939,11 +952,17 @@ def _ag_fixture(tmp_path, *, db_max=2, summary_count=3, truncated=False, gap=Fal
         ("antigravity", str(transcript), "transcript", "sid"),
         ("antigravity", str(summary), "summary", "sid"),
     ]
+    if shorter_copy:
+        copy = tmp_path / "z-copy" / transcript.relative_to(root)
+        copy.parent.mkdir(parents=True)
+        jsonl(copy, records[:1])
+        observations.append(("antigravity", str(copy), "transcript", "sid"))
     return next(iter_estate(estate(tmp_path, [("antigravity", "sid", db)], observations)))
 
 
-def test_antigravity_chunk_bytes_roles_and_covered_mirrors(tmp_path):
-    item = _ag_fixture(tmp_path)
+@pytest.mark.parametrize("shorter_copy", [False, True])
+def test_antigravity_chunk_bytes_roles_and_covered_mirrors(tmp_path, shorter_copy):
+    item = _ag_fixture(tmp_path, shorter_copy=shorter_copy)
     assert item.extra["body_status"] == "full"
     assert [(m.role, m.channel, m.text) for m in item.messages[:4]] == [
         ("user", "typed", "hello"),
@@ -951,14 +970,126 @@ def test_antigravity_chunk_bytes_roles_and_covered_mirrors(tmp_path):
         ("assistant", "reply", "answer"),
         ("assistant", "thinking", "reasoning"),
     ]
+    assert len(item.messages) == 5
     assert item.messages[4].role == "tool"
-    assert (
-        sum(
-            o.get("mirror_coverage") == "transcript_steps"
-            for o in item.extra["source_observations"]
-        )
-        == 2
+    assert {o.get("mirror_coverage") for o in item.extra["source_observations"]} == {
+        "transcript_text",
+        "transcript_steps",
+        None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("idx", "payload", "last_step", "text", "finding"),
+    [
+        (
+            2,
+            '{"role":"assistant","content":"database only"}',
+            None,
+            "database only",
+            "uncovered_database_step",
+        ),
+        (2, b"\x0a\x04text", None, "text", "protobuf_text_recovered_without_schema"),
+        (3, '{"role":"assistant","content":"answer"}', None, "answer", "uncovered_database_step"),
+        (
+            None,
+            '{"role":"assistant","content":"answer"}',
+            None,
+            "answer",
+            "invalid_database_step_index",
+        ),
+        (
+            -1,
+            '{"role":"assistant","content":"answer"}',
+            None,
+            "answer",
+            "invalid_database_step_index",
+        ),
+        (
+            2,
+            '{"role":"assistant","content":"database only"}',
+            {"content": "", "thinking": None, "tool_calls": []},
+            "database only",
+            "uncovered_database_step",
+        ),
+    ],
+)
+def test_antigravity_keeps_uncovered_database_text(
+    tmp_path, idx, payload, last_step, text, finding
+):
+    item = _ag_fixture(tmp_path, db_max=idx, db_payload=payload, last_step=last_step)
+    assert item.extra["body_status"] == "partial"
+    message = next(
+        m
+        for m in item.messages
+        if m.meta["source_locations"][0]["source_locator"].split("#")[-1].startswith("steps/")
     )
+    assert message.text == text
+    assert any(entry.startswith(finding + ":") for entry in item.extra["findings"])
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("content", ["answer", {"unsupported": "additional output"}]),
+        ("thinking", {"opaque": "reasoning"}),
+    ],
+)
+def test_antigravity_unrecognized_shapes_are_partial(tmp_path, field, value):
+    item = _ag_fixture(tmp_path, last_step={field: value})
+    assert item.extra["body_status"] == "partial"
+    assert any(f.startswith(f"unsupported_transcript_{field}:") for f in item.extra["findings"])
+    assert any(m.text == "answer" for m in item.messages)
+
+
+@pytest.mark.parametrize("chunk_failure", ["unreadable", "fifo"])
+def test_antigravity_chunk_failure_keeps_main_text(tmp_path, monkeypatch, chunk_failure):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    jsonl(transcript, [{"step_index": 0, "type": "PLANNER_RESPONSE", "content": "answer"}])
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    if chunk_failure == "fifo":
+        os.mkfifo(chunks / "00000000.jsonl")
+        finding = "transcript_chunk_not_regular_file"
+    else:
+        original = Path.iterdir
+
+        def iterdir(path):
+            if path == chunks:
+                raise PermissionError("synthetic access denial")
+            return original(path)
+
+        monkeypatch.setattr(Path, "iterdir", iterdir)
+        finding = "transcript_chunk_directory_unreadable"
+
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert [m.text for m in item.messages] == ["answer"]
+    assert any(f.startswith(finding + ":") for f in item.extra["findings"])
+
+
+def test_antigravity_corrected_partial_replaces_legacy_false_full(tmp_path):
+    fixed = _ag_fixture(tmp_path, db_payload='{"role":"assistant","content":"database only"}')
+    legacy = deepcopy(fixed)
+    legacy.provenance["reader"] = "library-native@1.1.5"
+    legacy.extra.update(body_status="full", findings=[])
+    legacy.messages = [m for m in legacy.messages if m.text != "database only"]
+    for source in legacy.extra["source_observations"]:
+        if source["source_path"].endswith(".db"):
+            source["mirror_coverage"] = "transcript_steps"
+    with Library.create(tmp_path / "library.sqlite") as library:
+        first = library.put(legacy)
+        shorter = deepcopy(fixed)
+        shorter.messages.pop(0)
+        assert library.put(shorter, reconcile=True)["disposition"] == "lower_body_coverage"
+        library.put(fixed, observation_only=True)
+        second = library.put(fixed, reconcile=True)
+        assert second["changed"]
+        current = library.record(first["uid"])
+        assert current["extra"]["body_status"] == "partial"
+        assert current["messages"][-1]["text"] == "database only"
+        assert not library.put(fixed, reconcile=True)["changed"]
 
 
 @pytest.mark.parametrize(
