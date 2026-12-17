@@ -17,7 +17,14 @@ def jules_session(tmp_path: Path) -> Path:
     folder.mkdir(parents=True)
     (folder / "summary.md").touch()
     (folder / "session.json").write_text(
-        json.dumps({"id": "123", "title": "Small task", "description": "First request"})
+        json.dumps(
+            {
+                "id": "123",
+                "title": "Small task",
+                "description": "First request",
+                "githubIssueId": "123",
+            }
+        )
     )
     (folder / "activities.json").write_text(
         json.dumps(
@@ -25,6 +32,7 @@ def jules_session(tmp_path: Path) -> Path:
                 {"id": "step-a", "agentActivity": {"agentMessaged": {"text": "Café ready"}}},
                 {
                     "id": "step-b",
+                    "createdAt": 1.25,
                     "userActivity": {
                         "feedbackGiven": {"feedback": "Check it again", "origin": "external"}
                     },
@@ -64,6 +72,7 @@ def test_cli_reads_contents_and_resumes_from_native_identity(
         ("system", None),
     ]
     assert rest["next_offset"] is None
+    assert rest["passages"][0]["timestamp"] == 1.25
 
     key = contents["passages"][1]["passage"]
     first = run("--passage", key, "--limit", "4")
@@ -133,6 +142,8 @@ def test_build_search_and_read_saved_jules_passages(
     assert [row["uid"] for row in hits] == ["jules-123"]
     answer = run("read", "jules-123", "--message", "1")
     assert (answer["role"], answer["text"]) == ("assistant", "Café ready")
+    prompt = run("read", "jules-123", "--message", "0")
+    assert (prompt["role"], prompt["channel"], prompt["typed_chars"]) == ("user", "system", 0)
     assert not run("search", "excluded", "--provider", "jules")["hits"]
 
     refused_export = tmp_path / "refused"

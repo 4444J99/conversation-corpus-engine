@@ -7,6 +7,7 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,16 @@ _TEXT_FIELDS = (
     ("agentActivity", "taskFailed", "userVisibleFailureMessage", "system"),
 )
 _TASK_FIELDS = dict.fromkeys(
-    ("id", "title", "suggestedTitle", "description", "createdAt", "updatedAt")
+    (
+        "id",
+        "title",
+        "suggestedTitle",
+        "description",
+        "createdAt",
+        "updatedAt",
+        "taskOrigin",
+        "githubIssueId",
+    )
 )
 _ACTIVITY_FIELDS: dict[str, Any] = dict.fromkeys(("id", "createdAt"))
 for _section, _event, _field, _role in _TEXT_FIELDS:
@@ -58,7 +68,8 @@ def _project(
         elif value_event in {"start_map", "start_array"}:
             raise ValueError(f"expected a scalar Jules export field: {key}")
         else:
-            result[key] = value
+            # Keep the direct reader's JSON-serializable numeric values.
+            result[key] = float(value) if isinstance(value, Decimal) else value
     raise ValueError("incomplete Jules export object")
 
 
@@ -160,6 +171,27 @@ def _string(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _library_message(row: dict[str, Any], *, issue_task: bool) -> Message:
+    role = row["role"]
+    channel = {"user": "typed", "assistant": "reply", "system": "system"}[role]
+    # The description of an issue-sourced task can be imported from the issue.
+    imported = row["passage"] == "prompt" and issue_task
+    return Message(
+        id=row["passage"],
+        role=role,
+        channel="system" if imported else channel,
+        text=row["text"],
+        ts=_string(row["timestamp"]),
+        typed_chars=0 if imported else None,
+        meta={
+            "source": row["source"],
+            "activity_kind": row["kind"],
+            "activity_id": row.get("activity_id"),
+            "origin": _string(row.get("origin")),
+        },
+    )
+
+
 def _listed_ids(path: Path) -> set[str]:
     try:
         before = _signature(path)
@@ -212,21 +244,7 @@ def iter_jules_export(
         try:
             task, activities = _read_session(root, folder.name)
             messages = [
-                Message(
-                    id=row["passage"],
-                    role=row["role"],
-                    channel={"user": "typed", "assistant": "reply", "system": "system"}[
-                        row["role"]
-                    ],
-                    text=row["text"],
-                    ts=_string(row["timestamp"]),
-                    meta={
-                        "source": row["source"],
-                        "activity_kind": row["kind"],
-                        "activity_id": row.get("activity_id"),
-                        "origin": _string(row.get("origin")),
-                    },
-                )
+                _library_message(row, issue_task=bool(task.get("githubIssueId")))
                 for row in _passages(task, activities)
             ]
         except (ValueError, OSError):
@@ -244,7 +262,11 @@ def iter_jules_export(
             updated=_string(task.get("updatedAt")),
             kind="session",
             messages=messages,
-            provenance={"source_file": str(folder / "session.json"), "reader": "jules-export@1"},
+            provenance={
+                "source_file": str(folder / "session.json"),
+                "reader": "jules-export@1",
+                "task_origin": _string(task.get("taskOrigin")),
+            },
             extra=extra,
         )
 

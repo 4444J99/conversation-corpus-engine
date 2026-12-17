@@ -357,9 +357,11 @@ to the private source manifest's `jules_exports` list. The regular library
 builder and in-place refresh read the same completed session folders. They
 index one `jules` record per task ID with its request, replies, feedback and
 visible failures in export order. The source files and JSON locations stay
-attached to the record. Code patches and operational activity payloads stay
-in the export. Missing, malformed, or unreadable sources are reported as
-coverage gaps. Search with `cce library search "terms" --provider jules`.
+attached to the record. An issue-sourced description inherits the Jules user
+role without being marked as typed by the account holder. Code patches and
+operational activity payloads stay in the export. Missing, malformed, or
+unreadable sources are reported as coverage gaps. Search with
+`cce library search "terms" --provider jules`.
 
 ## Web captures
 
