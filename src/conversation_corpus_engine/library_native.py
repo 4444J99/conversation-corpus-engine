@@ -124,7 +124,7 @@ class _Body:
         self.parent: str | None = None
         self.opencode_v2_bodies: dict[tuple[str, str], dict[str, Message]] = defaultdict(dict)
         self.antigravity_transcript_seen = False
-        self.antigravity_coverage: dict[int, Counter[_AntigravityBlock]] = {}
+        self.antigravity_coverage: dict[int, list[list[_AntigravityBlock]]] = {}
         self.antigravity_steps: dict[str, int] = {}
 
     def finding(self, code: str, path: Path, detail: str = "") -> None:
@@ -710,7 +710,7 @@ def _native_records(
     path: Path,
     body: _Body,
     *,
-    transcript: dict[int, Counter[_AntigravityBlock]] | None = None,
+    transcript: dict[int, list[_AntigravityBlock]] | None = None,
 ) -> None:
     if family == "codex":
         _codex(records, path, body)
@@ -801,11 +801,11 @@ def _native_records(
                         step_index=step,
                     )
                 if transcript is not None:
-                    transcript[step] = Counter(
+                    transcript[step] = [
                         (message.role, message.channel, message.text)
                         for message in observed
                         if message.text.strip()
-                    )
+                    ]
                 if record.get("truncated_fields"):
                     body.finding("transcript_truncated_fields", path, str(step))
             elif "messages" in record:
@@ -1254,19 +1254,26 @@ def _antigravity_database(
                 body.finding("identity_mismatch", path)
                 return
 
-        remaining = (
-            {idx: blocks.copy() for idx, blocks in coverage.items()}
-            if ids == {body.native_id}
-            else {}
-        )
+        remaining: dict[int, Counter[_AntigravityBlock]] = {}
+        if ids == {body.native_id}:
+            for index, copies in coverage.items():
+                combined: Counter[_AntigravityBlock] = Counter()
+                for sequence in copies:
+                    combined |= Counter(sequence)
+                remaining[index] = combined
 
         def covered(index: int, blocks: Iterator[_AntigravityBlock]) -> bool:
             available = remaining.get(index)
-            required = Counter(blocks)
+            ordered = list(blocks)
+            required = Counter(ordered)
             if available is None or not required or not required <= available:
                 return False
-            available.subtract(required)
-            return True
+            for sequence in coverage[index]:
+                candidates = iter(sequence)
+                if all(any(candidate == block for candidate in candidates) for block in ordered):
+                    available.subtract(required)
+                    return True
+            return False
 
         def covered_wire_text(index: int, leaves: list[tuple[str, str]]) -> bool:
             available = remaining.get(index)
@@ -1535,9 +1542,8 @@ def _read_source(
                 if not transcript or min(transcript) != 0 or len(transcript) != max(transcript) + 1:
                     body.finding("transcript_missing_steps", path)
                 if len(body.findings) == before_findings:
-                    for step, texts in transcript.items():
-                        combined = body.antigravity_coverage.setdefault(step, Counter())
-                        combined |= texts
+                    for step, blocks in transcript.items():
+                        body.antigravity_coverage.setdefault(step, []).append(blocks)
         elif base_suffix == ".json":
             payload = json.loads(text)
             if isinstance(payload, dict) and (

@@ -1094,6 +1094,32 @@ def test_antigravity_json_mirror_requires_matching_role_and_channel(tmp_path, ro
 
 
 @pytest.mark.parametrize(
+    ("database_order", "folds"),
+    [
+        (["alpha", "middle", "omega"], True),
+        (["alpha", "omega"], True),
+        (["omega", "middle", "alpha"], False),
+    ],
+    ids=["identical", "ordered-subset", "reordered"],
+)
+def test_antigravity_json_mirror_requires_ordered_blocks(tmp_path, database_order, folds):
+    transcript_order = ["alpha", "middle", "omega"]
+    item = _ag_fixture(
+        tmp_path,
+        db_payload=json.dumps({"role": "assistant", "content": database_order}),
+        last_step={"content": transcript_order, "thinking": "", "tool_calls": []},
+    )
+    texts = [m.text for m in item.messages[2:]]
+    if folds:
+        assert item.extra["body_status"] == "full"
+        assert texts == transcript_order
+    else:
+        assert item.extra["body_status"] == "partial"
+        assert any(f.startswith("uncovered_database_step:") for f in item.extra["findings"])
+        assert texts == transcript_order + database_order
+
+
+@pytest.mark.parametrize(
     ("field", "value"),
     [
         ("content", ["answer", {"unsupported": "additional output"}]),
