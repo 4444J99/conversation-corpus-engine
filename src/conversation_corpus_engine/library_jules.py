@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
+import os
 import re
-from collections.abc import Iterator
+import stat
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import ijson
+
+from .archive_model import Conversation, Message
 from .library_paths import _absolute, _no_symlinks
 
 MAX_CONTENTS = 100
@@ -19,15 +23,69 @@ _TEXT_FIELDS = (
     ("agentActivity", "agentMessaged", "text", "assistant"),
     ("agentActivity", "taskFailed", "userVisibleFailureMessage", "system"),
 )
+_TASK_FIELDS = dict.fromkeys(
+    ("id", "title", "suggestedTitle", "description", "createdAt", "updatedAt")
+)
+_ACTIVITY_FIELDS: dict[str, Any] = dict.fromkeys(("id", "createdAt"))
+for _section, _event, _field, _role in _TEXT_FIELDS:
+    _ACTIVITY_FIELDS.setdefault(_section, {})[_event] = {_field: None, "origin": None}
 
 
-def _load(path: Path) -> Any:
+def _skip(events: Iterator[tuple[str, Any]], first_event: str) -> None:
+    depth = int(first_event in {"start_map", "start_array"})
+    while depth:
+        event, _ = next(events)
+        depth += int(event in {"start_map", "start_array"})
+        depth -= int(event in {"end_map", "end_array"})
+
+
+def _project(
+    events: Iterator[tuple[str, Any]], fields: dict[str, Any], first_event: str
+) -> dict[str, Any]:
+    if first_event != "start_map":
+        raise ValueError("expected a Jules export object")
+    result = {}
+    for event, key in events:
+        if event == "end_map":
+            return result
+        value_event, value = next(events)
+        if key not in fields:
+            _skip(events, value_event)
+        elif key in result:
+            raise ValueError(f"duplicate Jules export field: {key}")
+        elif fields[key] is not None:
+            result[key] = _project(events, fields[key], value_event)
+        elif value_event in {"start_map", "start_array"}:
+            raise ValueError(f"expected a scalar Jules export field: {key}")
+        else:
+            result[key] = value
+    raise ValueError("incomplete Jules export object")
+
+
+def _load(path: Path, fields: dict[str, Any], *, array: bool = False) -> Iterator[dict[str, Any]]:
+    """Decode only selected fields. The saved JSON can embed very large patch strings."""
     _no_symlinks(path)
     try:
         if not path.is_file():
             raise ValueError(f"missing Jules export file: {path.name}")
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as error:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(f"not a regular Jules export file: {path.name}")
+            events = iter(ijson.basic_parse(stream))
+            first_event, _ = next(events)
+            if array:
+                if first_event != "start_array":
+                    raise ValueError(f"expected an array in Jules export file: {path.name}")
+                for event, _ in events:
+                    if event == "end_array":
+                        break
+                    yield _project(events, fields, event)
+            else:
+                yield _project(events, fields, first_event)
+            if next(events, None) is not None:
+                raise ValueError(f"unexpected trailing Jules export content: {path.name}")
+    except (UnicodeError, ijson.JSONError, StopIteration) as error:
         raise ValueError(f"invalid JSON in Jules export file: {path.name}") from error
 
 
@@ -74,6 +132,111 @@ def _passages(task: dict[str, Any], activities: list[Any]) -> Iterator[dict[str,
             }
 
 
+def _signature(path: Path) -> tuple[int, int, int, int, int]:
+    _no_symlinks(path)
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read_session(root: Path, session: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    folder = root / "sessions" / session
+    marker = folder / "summary.md"
+    _no_symlinks(marker)
+    if not marker.is_file():
+        raise ValueError("Jules session is missing or its export is incomplete")
+    task_file, activity_file = folder / "session.json", folder / "activities.json"
+    members = (marker, task_file, activity_file)
+    before = [_signature(path) for path in members]
+    (task,) = _load(task_file, _TASK_FIELDS)
+    if task.get("id") != session:
+        raise ValueError("Jules session identity does not match its export directory")
+    activities = list(_load(activity_file, _ACTIVITY_FIELDS, array=True))
+    if [_signature(path) for path in members] != before:
+        raise ValueError("Jules export changed during read")
+    return task, activities
+
+
+def _string(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def iter_jules_export(
+    root: Path,
+    *,
+    findings: list[dict[str, Any]],
+    check_bound: Callable[[], None],
+) -> Iterator[Conversation]:
+    """Read completed task folders from one explicit export root."""
+    sessions = root / "sessions"
+    _no_symlinks(sessions)
+    if not sessions.is_dir():
+        findings.append({"code": "jules_sessions_missing", "path": str(sessions)})
+        return
+    candidates = sorted(entry for entry in sessions.iterdir() if _SESSION_ID.fullmatch(entry.name))
+    if not candidates:
+        findings.append({"code": "jules_export_empty", "path": str(sessions)})
+    listing = root / "sessions.json"
+    if listing.exists() or listing.is_symlink():
+        try:
+            before = _signature(listing)
+            listed: set[str] = set()
+            for row in _load(listing, {"id": None}, array=True):
+                check_bound()
+                session = row.get("id")
+                if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+                    raise ValueError("invalid Jules session ID in export listing")
+                if session in listed:
+                    raise ValueError("duplicate Jules session ID in export listing")
+                listed.add(session)
+            if _signature(listing) != before:
+                raise ValueError("Jules export listing changed during read")
+        except (ValueError, OSError):
+            findings.append({"code": "jules_listing_unavailable", "path": str(listing)})
+        else:
+            for missing in sorted(listed.difference(folder.name for folder in candidates)):
+                findings.append({"code": "jules_session_missing", "path": str(sessions / missing)})
+    for folder in candidates:
+        check_bound()
+        try:
+            task, activities = _read_session(root, folder.name)
+            messages = [
+                Message(
+                    id=row["passage"],
+                    role=row["role"],
+                    channel={"user": "typed", "assistant": "reply", "system": "system"}[
+                        row["role"]
+                    ],
+                    text=row["text"],
+                    ts=_string(row["timestamp"]),
+                    meta={
+                        "source": row["source"],
+                        "activity_kind": row["kind"],
+                        "activity_id": row.get("activity_id"),
+                        "origin": _string(row.get("origin")),
+                    },
+                )
+                for row in _passages(task, activities)
+            ]
+        except (ValueError, OSError):
+            findings.append({"code": "jules_session_unavailable", "path": str(folder)})
+            continue
+        extra = {"wing": "ai", "lane": "coding", "body_status": "full"}
+        if not messages:
+            extra["body_status"] = "metadata_only"
+            findings.append({"code": "jules_session_has_no_text", "path": str(folder)})
+        yield Conversation(
+            provider="jules",
+            source_id=folder.name,
+            title=_string(task.get("title")) or _string(task.get("suggestedTitle")) or "Jules task",
+            created=_string(task.get("createdAt")),
+            updated=_string(task.get("updatedAt")),
+            kind="session",
+            messages=messages,
+            provenance={"source_file": str(folder / "session.json"), "reader": "jules-export@1"},
+            extra=extra,
+        )
+
+
 def read_jules(
     root: Path,
     session: str,
@@ -91,17 +254,7 @@ def read_jules(
         raise ValueError(f"Jules read needs a nonnegative offset and a limit from 1 to {max_limit}")
     if digest is not None and passage is None:
         raise ValueError("a Jules content digest requires --passage")
-    folder = _absolute(root.expanduser()) / "sessions" / session
-    marker = folder / "summary.md"
-    _no_symlinks(marker)
-    if not marker.is_file():
-        raise ValueError("Jules session is missing or its export is incomplete")
-    task = _load(folder / "session.json")
-    if not isinstance(task, dict) or task.get("id") != session:
-        raise ValueError("Jules session identity does not match its export directory")
-    activities = _load(folder / "activities.json")
-    if not isinstance(activities, list):
-        raise ValueError("expected a Jules activities array")
+    task, activities = _read_session(_absolute(root.expanduser()), session)
     base = {"provider": "jules", "session_id": session, "offset": offset}
     end = offset + limit
     entries = list(_passages(task, activities))

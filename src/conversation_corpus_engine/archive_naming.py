@@ -84,6 +84,7 @@ PROVIDER_SCOPES: tuple[str, ...] = (
     "googledrive",
     "grok",
     "imessage",
+    "jules",
     "localmemory",
     "mistral",
     "notebooklm",

@@ -5,6 +5,8 @@ from typing import Any
 import pytest
 
 from conversation_corpus_engine.cli import build_parser
+from conversation_corpus_engine.corpus_store import register_corpus_store
+from conversation_corpus_engine.library_build import build_library, publish_library
 from conversation_corpus_engine.library_commands import handle_library
 from conversation_corpus_engine.library_jules import read_jules
 
@@ -105,3 +107,40 @@ def test_reader_refuses_ambiguous_activity_identity(tmp_path: Path, jules_sessio
     activities.write_text(json.dumps([*rows, rows[0]]))
     with pytest.raises(ValueError, match="duplicate Jules activity ID"):
         read_jules(tmp_path, "123", passage="agentMessaged:step-a")
+
+
+def test_build_search_and_read_saved_jules_passages(
+    tmp_path: Path, jules_session: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project, store, export = (tmp_path / name for name in ("project", "store", "export"))
+    project.mkdir()
+    store.mkdir()
+    export.mkdir()
+    jules_session.parent.rename(export / "sessions")
+    register_corpus_store(project, store)
+    manifest = {"schema": "cce.library-sources.v1", "jules_exports": [str(export)]}
+    report = build_library(manifest, project_root=project, store_root=store)
+    assert report["coverage_complete"]
+    assert report["sources"][0] == {"kind": "jules_export", "path": str(export), "records": 1}
+    publish_library(Path(report["generation"]), project_root=project, store_root=store)
+
+    def run(*args: str) -> dict[str, Any]:
+        options = build_parser().parse_args(["library", *args, "--store-root", str(store)])
+        assert handle_library(options) == 0
+        return json.loads(capsys.readouterr().out)
+
+    hits = run("search", "Café", "--provider", "jules")["hits"]
+    assert [row["uid"] for row in hits] == ["jules-123"]
+    answer = run("read", "jules-123", "--message", "1")
+    assert (answer["role"], answer["text"]) == ("assistant", "Café ready")
+    assert not run("search", "excluded", "--provider", "jules")["hits"]
+
+    activities = export / "sessions" / "123" / "activities.json"
+    activities.write_bytes(activities.read_bytes() + b"[]")
+    (export / "sessions.json").write_text('[{"id":"123"},{"id":"456"}]')
+    broken = build_library(manifest, project_root=project, store_root=store)
+    assert broken["coverage_complete"] is False
+    assert [item["code"] for item in broken["findings"]] == [
+        "jules_session_missing",
+        "jules_session_unavailable",
+    ]
