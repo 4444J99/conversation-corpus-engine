@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
+import pytest
+
+from conversation_corpus_engine import app_cache_sqlite
 from conversation_corpus_engine.credential_redaction import MARKER
 from conversation_corpus_engine.orca_journal_import import (
     ABSENT,
@@ -12,6 +16,7 @@ from conversation_corpus_engine.orca_journal_import import (
     INCOMPLETE,
     LAUNCH_FAILURE,
     NATIVE_UNVERIFIED,
+    OrcaJournalImportError,
     import_orca_journal_dialogues,
 )
 
@@ -377,3 +382,110 @@ def test_a_completed_shape_without_a_provider_handle_is_unverified(tmp_path: Pat
     (record,) = import_orca_journal_dialogues(database)
     assert record.classification == NATIVE_UNVERIFIED
     assert record.conversation is None
+
+
+@pytest.mark.parametrize("ordinal", [0, 6])
+def test_sign_in_failure_preserves_completed_dialogue(tmp_path: Path, ordinal: int) -> None:
+    database = tmp_path / "journal.sqlite"
+    _completed_fixture(database)
+    with closing(sqlite3.connect(database)) as connection, connection:
+        _add(
+            connection,
+            JOURNAL,
+            ordinal,
+            "failed-attempt",
+            "status",
+            "",
+            "",
+            _payload({"kind": "status", "failure": {"kind": "notSignedIn"}}),
+            signed_out=1,
+        )
+
+    (record,) = import_orca_journal_dialogues(database, journal_ids=[JOURNAL])
+    assert record.classification == COMPLETED
+    assert record.roles == ("user", "assistant")
+    assert record.conversation is not None
+
+
+def test_wal_rows_are_read_without_touching_source_sidecars(tmp_path: Path) -> None:
+    database = tmp_path / "journal.sqlite"
+    _completed_fixture(database)
+    with closing(sqlite3.connect(database)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "update journal_items set payload_json = ? where item_id = ?",
+            (_message("assistant", "WAL reply", "")[3], f"claude:{NATIVE}:assistant"),
+        )
+        writer.commit()
+        assert database.with_suffix(".sqlite-wal").stat().st_size
+        before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+        (record,) = import_orca_journal_dialogues(database, journal_ids=[JOURNAL])
+        assert record.conversation is not None
+        assert record.conversation.messages[-1].text == "WAL reply"
+        assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+    assert {path.name for path in tmp_path.iterdir()} == {database.name}
+    (record,) = import_orca_journal_dialogues(database, journal_ids=[JOURNAL])
+    assert record.conversation is not None
+    assert record.conversation.messages[-1].text == "WAL reply"
+    assert {path.name for path in tmp_path.iterdir()} == {database.name}
+
+
+def test_harness_user_turn_is_machine_authored(tmp_path: Path) -> None:
+    database = tmp_path / "journal.sqlite"
+    _completed_fixture(database)
+    harness = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker."
+    with closing(sqlite3.connect(database)) as connection, connection:
+        _add(connection, JOURNAL, 0, "dispatcher", *_message("user", harness, "dispatcher"))
+
+    (record,) = import_orca_journal_dialogues(database, journal_ids=[JOURNAL])
+    assert record.conversation is not None
+    injected, human, assistant = record.conversation.messages
+    assert injected.text == harness
+    assert injected.author == "machine"
+    assert injected.channel == "system"
+    assert injected.typed_chars == 0
+    assert injected.meta["author_basis"] == "harness-text"
+    assert human.author == "human"
+    assert assistant.author == "machine"
+    assert record.conversation.index_row()["snippet"].startswith("please file this token")
+
+
+def test_unordered_requests_are_sorted(tmp_path: Path) -> None:
+    database = tmp_path / "journal.sqlite"
+    _completed_fixture(database)
+    selection = {JOURNAL, FAILURE_JOURNAL, "missing", "absent"}
+    for unordered in (selection, frozenset(selection)):
+        records = import_orca_journal_dialogues(database, journal_ids=unordered)
+        assert [record.journal_session_id for record in records] == sorted(selection)
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_snapshot_connection_closes_on_success_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, malformed: bool
+) -> None:
+    database = tmp_path / "journal.sqlite"
+    _completed_fixture(database)
+    if malformed:
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("update journal_items set payload_json = 'broken JSON'")
+
+    connect = sqlite3.connect
+    opened = []
+
+    def track_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(app_cache_sqlite.sqlite3, "connect", track_connection)
+    if malformed:
+        with pytest.raises(OrcaJournalImportError, match="payload is not JSON"):
+            import_orca_journal_dialogues(database, journal_ids=[JOURNAL])
+    else:
+        (record,) = import_orca_journal_dialogues(database, journal_ids=[JOURNAL])
+        assert record.classification == COMPLETED
+    (connection,) = opened
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connection.execute("SELECT 1")

@@ -43,17 +43,16 @@ def snapshot(path: Path) -> Iterator[sqlite3.Connection]:
         copy = scratch / "snapshot.sqlite"
         for _ in range(ATTEMPTS):
             try:
-                has_log = log.exists() and log.stat().st_size > 0
-                before = (_stamp(path), _stamp(log) if has_log else None)
+                before = (_stamp(path), _stamp(log) if log.exists() else None)
                 total = before[0][0] + (before[1][0] if before[1] else 0)
                 if total > MAX_BYTES or total > shutil.disk_usage(scratch).free // 2:
                     raise SnapshotError("database too large to snapshot")
                 shutil.copyfile(path, copy)
                 copied_log = Path(str(copy) + "-wal")
                 copied_log.unlink(missing_ok=True)
-                if has_log:
+                if before[1] and before[1][0]:
                     shutil.copyfile(log, copied_log)
-                after = (_stamp(path), _stamp(log) if has_log else None)
+                after = (_stamp(path), _stamp(log) if log.exists() else None)
             except FileNotFoundError:
                 continue  # the app closed its last connection and checkpointed the log away
             if after == before:

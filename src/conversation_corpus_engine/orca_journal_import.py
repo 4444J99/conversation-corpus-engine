@@ -12,13 +12,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
+from .app_cache_sqlite import SnapshotError, snapshot
 from .archive_model import Conversation, Message, clean_text, finalize_conversation, to_iso
+from .archive_provenance import reclassify_typed_turns
 from .credential_redaction import mask_conversation
 
 COMPLETED = "completed_dialogue"
@@ -57,35 +58,35 @@ def import_orca_journal_dialogues(
 ) -> tuple[OrcaJournalRecord, ...]:
     """Import selected journals, or every journal session, in a stable order.
 
-    The connection is read-only. Requested ids that have no rows come back as
-    ``absent``. Launch failures are returned so a caller can see them, and they
-    never carry a conversation.
+    Read a private snapshot including any pending WAL. Preserve ordered requests
+    and sort sets. Requested ids without rows come back as ``absent``. Launch
+    failures without completed dialogue never carry a conversation.
     """
 
     path = Path(database)
     if not path.is_file():
         raise FileNotFoundError(path)
-    requested = tuple(dict.fromkeys(journal_ids)) if journal_ids is not None else None
-    with _read_only(path) as connection:
-        present = _session_ids(connection, requested)
-        records = [
-            _import_session(connection, journal_id)
-            if journal_id in present
-            else OrcaJournalRecord(ABSENT, journal_id, "", (), None, 0)
-            for journal_id in (requested if requested is not None else present)
-        ]
-    return tuple(records)
+    requested = None
+    if isinstance(journal_ids, Set):
+        requested = tuple(sorted(journal_ids))
+    elif journal_ids is not None:
+        requested = tuple(dict.fromkeys(journal_ids))
+    if requested == ():
+        return ()
 
-
-def _read_only(path: Path) -> sqlite3.Connection:
-    uri = f"file:{quote(str(path.resolve()))}?mode=ro"
     try:
-        connection = sqlite3.connect(uri, uri=True)
-    except sqlite3.Error as exc:
-        raise OrcaJournalImportError("journal database could not be opened read-only") from exc
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA query_only=ON")
-    return connection
+        with snapshot(path) as connection:
+            connection.row_factory = sqlite3.Row
+            present = _session_ids(connection, requested)
+            present_ids = set(present)
+            return tuple(
+                _import_session(connection, journal_id)
+                if journal_id in present_ids
+                else OrcaJournalRecord(ABSENT, journal_id, "", (), None, 0)
+                for journal_id in (requested if requested is not None else present)
+            )
+    except (SnapshotError, sqlite3.Error) as exc:
+        raise OrcaJournalImportError("journal database snapshot could not be read") from exc
 
 
 def _session_ids(
@@ -116,13 +117,14 @@ def _import_session(connection: sqlite3.Connection, journal_id: str) -> OrcaJour
     ).fetchall()
     parsed = [_parsed_row(row) for row in rows]
     native_id, identity = _native_identity(connection, journal_id, parsed)
-    if _is_launch_failure(parsed):
-        return OrcaJournalRecord(LAUNCH_FAILURE, journal_id, native_id, (), None, 0)
     messages = _visible_messages(parsed)
     roles = tuple(message.role for message in messages)
+    completed = _is_completed(parsed, messages)
+    if not completed and _is_launch_failure(parsed):
+        return OrcaJournalRecord(LAUNCH_FAILURE, journal_id, native_id, (), None, 0)
     if identity:
         return OrcaJournalRecord(identity, journal_id, native_id, roles, None, 0)
-    if not _is_completed(parsed, messages):
+    if not completed:
         return OrcaJournalRecord(INCOMPLETE, journal_id, native_id, roles, None, 0)
     record = _session_record(connection, journal_id)
     conversation = Conversation(
@@ -143,6 +145,7 @@ def _import_session(connection: sqlite3.Connection, journal_id: str) -> OrcaJour
     )
     changed = mask_conversation(conversation)
     finalize_conversation(conversation)
+    reclassify_typed_turns(conversation)
     return OrcaJournalRecord(COMPLETED, journal_id, native_id, roles, conversation, changed)
 
 
