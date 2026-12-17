@@ -8,7 +8,7 @@ from conversation_corpus_engine.cli import build_parser
 from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.library_build import build_library, publish_library
 from conversation_corpus_engine.library_commands import handle_library
-from conversation_corpus_engine.library_jules import read_jules
+from conversation_corpus_engine.library_jules import iter_jules_export, read_jules
 from conversation_corpus_engine.library_store import Library
 
 
@@ -118,6 +118,19 @@ def test_reader_refuses_ambiguous_activity_identity(tmp_path: Path, jules_sessio
     activities.write_text(json.dumps([*rows, rows[0]]))
     with pytest.raises(ValueError, match="duplicate Jules activity ID"):
         read_jules(tmp_path, "123", passage="agentMessaged:step-a")
+
+
+def test_ingest_propagates_the_build_deadline(
+    tmp_path: Path, jules_session: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def expired(root: Path, session: str) -> None:
+        raise TimeoutError("library execution deadline exceeded")
+
+    monkeypatch.setattr("conversation_corpus_engine.library_jules._read_session", expired)
+    findings: list[dict[str, Any]] = []
+    with pytest.raises(TimeoutError, match="library execution deadline exceeded"):
+        list(iter_jules_export(tmp_path, findings=findings, check_bound=lambda: None))
+    assert not findings
 
 
 def test_build_search_and_read_saved_jules_passages(

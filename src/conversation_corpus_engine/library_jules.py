@@ -232,6 +232,8 @@ def iter_jules_export(
     except FileNotFoundError:
         findings.append({"code": "jules_sessions_missing", "path": str(sessions)})
         return
+    except TimeoutError:
+        raise
     except (OSError, ValueError):
         findings.append({"code": "jules_sessions_unavailable", "path": str(sessions)})
         return
@@ -240,6 +242,8 @@ def iter_jules_export(
     listing = root / "sessions.json"
     try:
         listed = _listed_ids(listing)
+    except TimeoutError:
+        raise
     except (ValueError, OSError):
         findings.append({"code": "jules_listing_unavailable", "path": str(listing)})
     else:
@@ -255,6 +259,8 @@ def iter_jules_export(
                 _library_message(row, issue_task=bool(task.get("githubIssueId")))
                 for row in _passages(task, activities)
             ]
+        except TimeoutError:
+            raise
         except (ValueError, OSError, OverflowError):
             findings.append({"code": "jules_session_unavailable", "path": str(folder)})
             continue
