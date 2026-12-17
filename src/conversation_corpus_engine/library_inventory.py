@@ -220,10 +220,18 @@ CREATE TABLE source_custody_findings (
 """
 
 
-def _observe(conn: sqlite3.Connection, family: str, path: Path, object_key: str, native_id: str):
+def _observe(
+    conn: sqlite3.Connection,
+    family: str,
+    path: Path,
+    object_key: str,
+    native_id: str,
+    *,
+    literal: bool = False,
+):
     conn.execute(
         "INSERT OR IGNORE INTO source_observations VALUES (?,?,?,?)",
-        (family, _key(path), str(object_key), native_id),
+        (family, str(_literal(path)) if literal else _key(path), str(object_key), native_id),
     )
 
 
@@ -300,6 +308,7 @@ def _upsert(
     branch: str | None = None,
     head: str | None = None,
     snippet: str = "",
+    literal_source: bool = False,
 ) -> None:
     if not isinstance(sid, str) or not sid:
         raise _Problem("native_identity_missing")
@@ -320,7 +329,19 @@ def _upsert(
             prompt_snippet=excluded.prompt_snippet,status='unknown',irf_owner=NULL,
             custody_path=excluded.custody_path
         """,
-        (sid, family, kind, parent, started, project, branch, head, title, snippet, _key(source)),
+        (
+            sid,
+            family,
+            kind,
+            parent,
+            started,
+            project,
+            branch,
+            head,
+            title,
+            snippet,
+            str(_literal(source)) if literal_source else _key(source),
+        ),
     )
 
 
@@ -1233,6 +1254,17 @@ def _antigravity(run: _Run, sources: Sequence[Path]) -> None:
             if not databases:
                 _unresolved(run.conn, family, path, "source", "no_native_databases")
             units.extend(("database", database) for database in databases)
+            for candidate in sorted(
+                (path / "brain").glob("*/.system_generated/logs/transcript_full.jsonl")
+            ):
+                resolved = _contained(run, family, path, candidate)
+                if resolved is not None and resolved.is_file():
+                    # The logical path binds the session and locates its chunk directory.
+                    units.append(("transcript", candidate))
+                elif resolved is not None:
+                    _unresolved(
+                        run.conn, family, candidate, "transcript", "source_not_regular_file"
+                    )
         elif path.is_file():
             units.append(("database" if path.suffix in DATABASE_SUFFIXES else "census", path))
         else:
@@ -1242,12 +1274,25 @@ def _antigravity(run: _Run, sources: Sequence[Path]) -> None:
         family,
         units,
         probe=lambda unit: unit[1],
-        scope=lambda unit: _census_base(unit[1]) if unit[0] == "census" else None,
+        scope=lambda unit: (
+            _census_base(unit[1])
+            if unit[0] == "census"
+            else ("transcript", str(unit[1]))
+            if unit[0] == "transcript"
+            else None
+        ),
     ):
         run.check()
         with _source(run, family, path):
             if kind == "database":
                 _antigravity_database(run, path)
+            elif kind == "transcript":
+                sid = path.parent.parent.parent.name
+                if not run.conn.execute(
+                    "SELECT 1 FROM sessions WHERE agent_family=? AND session_id=?", (family, sid)
+                ).fetchone():
+                    _upsert(run.conn, family, sid, path, literal_source=True)
+                _observe(run.conn, family, path, "transcript", sid, literal=True)
             else:
                 _antigravity_census(run, path)
 

@@ -1,10 +1,11 @@
 import json
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
 
-from conversation_corpus_engine import library_build
+from conversation_corpus_engine import library_build, library_native
 from conversation_corpus_engine.archive_model import Conversation, Message
 from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.library_build import (
@@ -12,6 +13,7 @@ from conversation_corpus_engine.library_build import (
     current_generation,
     publish_library,
 )
+from conversation_corpus_engine.library_inventory import InventorySources, build_inventory
 from conversation_corpus_engine.library_store import Library
 
 
@@ -353,3 +355,82 @@ def test_historical_archive_adds_snapshot_without_replacing_current_body(tmp_pat
             in library.record(uid, digest=old["digest"])["messages"][0]["text"]
         )
     assert second["inherited_report"]["path"] == str(Path(first["generation"]) / "report.json")
+
+
+@pytest.mark.parametrize("incomplete", ["truncated", "unknown_type", "legacy_json"])
+def test_antigravity_partial_growth_publishes_searchable_turns(tmp_path, monkeypatch, incomplete):
+    project, store, root = (tmp_path / name for name in ("project", "store", "antigravity"))
+    project.mkdir()
+    store.mkdir(mode=0o700)
+    register_corpus_store(project, store)
+    transcript = root / "brain/sid/.system_generated/logs/transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    db = root / "conversations/sid.db"
+    db.parent.mkdir()
+    with sqlite3.connect(db) as connection:
+        connection.executescript(
+            "CREATE TABLE trajectory_meta (cascade_id TEXT);"
+            "INSERT INTO trajectory_meta VALUES ('sid');"
+            "CREATE TABLE steps (idx INTEGER, step_payload BLOB);"
+        )
+        db_payload = (
+            json.dumps({"role": "assistant", "content": "answer"})
+            if incomplete == "legacy_json"
+            else b"\x0a\x06answer"
+        )
+        connection.execute("INSERT INTO steps VALUES (?, ?)", (0, db_payload))
+
+    def manifest(name, steps):
+        if steps:
+            transcript.write_text("".join(json.dumps(step) + "\n" for step in steps))
+        output = tmp_path / name
+        build_inventory(InventorySources(antigravity_sources=[root]), output)
+        return {
+            "schema": library_build.SOURCES_SCHEMA,
+            "estate_databases": [str(output / "session-corpus.db")],
+        }
+
+    first = {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "answer"}
+    with monkeypatch.context() as patch:
+        if incomplete == "legacy_json":
+            # Build from JSON rows only, with the provenance emitted by main's reader.
+            patch.setattr(library_native, "ANTIGRAVITY_TRANSCRIPT_READER", "library-native@1.1.2")
+        initial = build_library(
+            manifest("initial", [] if incomplete == "legacy_json" else [first]),
+            project_root=project,
+            store_root=store,
+        )
+    publish_library(Path(initial["generation"]), project_root=project, store_root=store)
+    with Library(current_generation(store) / "library.sqlite") as library:
+        uid = library.connection.execute("SELECT uid FROM records").fetchone()[0]
+        original = library.record(uid)
+        assert original["extra"]["body_status"] == "full"
+        if incomplete == "legacy_json":
+            assert original["provenance"]["reader"] == "library-native@1.1.2"
+        assert library.search("newly appended")["total"] == 0
+
+    new_turn = {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "newly appended"}
+    if incomplete == "unknown_type":
+        new_turn["type"] = "FUTURE_STEP"
+    else:
+        new_turn["truncated_fields"] = ["content"]
+    if incomplete == "legacy_json":
+        with sqlite3.connect(db) as connection:
+            connection.execute(
+                "INSERT INTO steps VALUES (?, ?)",
+                (1, json.dumps({"role": "assistant", "content": "newly appended"})),
+            )
+    library_build.refresh_library(
+        manifest("grown", [first, new_turn]),
+        project_root=project,
+        store_root=store,
+    )
+    with Library(current_generation(store) / "library.sqlite") as library:
+        record = library.record(uid)
+        assert record["extra"]["body_status"] == "partial"
+        assert list(dict.fromkeys(m["text"] for m in record["messages"])) == [
+            "answer",
+            "newly appended",
+        ]
+        assert len(library.history(uid)) == 2
+        assert library.search("newly appended")["total"] == 1

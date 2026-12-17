@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import sqlite3
 from copy import deepcopy
 from dataclasses import replace
@@ -888,3 +889,429 @@ def test_codex_later_matching_header_cannot_override_wrong_primary(tmp_path):
     item = next(iter_estate(estate(tmp_path, [("codex", "child", source)])))
     assert not item.messages
     assert any("identity_mismatch" in f for f in item.extra["findings"])
+
+
+def _ag_fixture(
+    tmp_path,
+    *,
+    db_max=2,
+    db_payload=b"\x0a\x06answer",
+    summary_count=3,
+    truncated=False,
+    gap=False,
+    shorter_copy=False,
+    last_step=None,
+):
+    root = tmp_path / "ag"
+    transcript = root / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hello"},
+        {"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "parent"},
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "answer",
+            "thinking": "reasoning",
+            "tool_calls": [{"name": "test"}],
+            "truncated_fields": ["content"] if truncated else [],
+        },
+    ]
+    if last_step is not None:
+        records[-1].update(last_step)
+    if gap:
+        records.pop(1)
+    raw = b"".join((json.dumps(r) + "\n").encode() for r in records)
+    transcript.write_bytes(raw)
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    (chunks / "00000000.jsonl").write_bytes(raw[:17])
+    (chunks / "00000001.jsonl").write_bytes(raw[17:])
+    db = root / "conversations" / "sid.db"
+    db.parent.mkdir()
+    with sqlite3.connect(db) as connection:
+        connection.executescript(
+            "CREATE TABLE trajectory_meta (cascade_id TEXT);"
+            "INSERT INTO trajectory_meta VALUES ('sid');"
+            "CREATE TABLE steps (idx INTEGER, step_payload BLOB);"
+        )
+        connection.execute("INSERT INTO steps VALUES (?, ?)", (db_max, db_payload))
+    summary = root / "conversation_summaries.db"
+    with sqlite3.connect(summary) as connection:
+        connection.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, "
+            "preview TEXT, step_count INTEGER, last_modified_time TEXT, "
+            "parent_conversation_id TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO conversation_summaries VALUES ('sid', '', '', ?, '', NULL)",
+            (summary_count,),
+        )
+    observations = [
+        ("antigravity", str(transcript), "transcript", "sid"),
+        ("antigravity", str(summary), "summary", "sid"),
+    ]
+    if shorter_copy:
+        copy = tmp_path / "z-copy" / transcript.relative_to(root)
+        copy.parent.mkdir(parents=True)
+        jsonl(copy, records[:1])
+        observations.append(("antigravity", str(copy), "transcript", "sid"))
+    return next(iter_estate(estate(tmp_path, [("antigravity", "sid", db)], observations)))
+
+
+@pytest.mark.parametrize("shorter_copy", [False, True])
+def test_antigravity_chunk_bytes_roles_and_covered_mirrors(tmp_path, shorter_copy):
+    item = _ag_fixture(tmp_path, shorter_copy=shorter_copy)
+    assert item.extra["body_status"] == "full"
+    assert [(m.role, m.channel, m.text) for m in item.messages[:4]] == [
+        ("user", "typed", "hello"),
+        ("system", "system", "parent"),
+        ("assistant", "reply", "answer"),
+        ("assistant", "thinking", "reasoning"),
+    ]
+    assert len(item.messages) == 5
+    assert item.messages[4].role == "tool"
+    assert {o.get("mirror_coverage") for o in item.extra["source_observations"]} == {
+        "transcript_text",
+        "transcript_steps",
+        None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("idx", "payload", "last_step", "text", "finding"),
+    [
+        (
+            2,
+            '{"role":"assistant","content":"database only"}',
+            None,
+            "database only",
+            "uncovered_database_step",
+        ),
+        (2, b"\x0a\x04text", None, "text", "protobuf_text_recovered_without_schema"),
+        (3, '{"role":"assistant","content":"answer"}', None, "answer", "uncovered_database_step"),
+        (
+            None,
+            '{"role":"assistant","content":"answer"}',
+            None,
+            "answer",
+            "invalid_database_step_index",
+        ),
+        (
+            -1,
+            '{"role":"assistant","content":"answer"}',
+            None,
+            "answer",
+            "invalid_database_step_index",
+        ),
+        (
+            2,
+            '{"role":"assistant","content":"database only"}',
+            {"content": "", "thinking": None, "tool_calls": []},
+            "database only",
+            "uncovered_database_step",
+        ),
+    ],
+)
+def test_antigravity_keeps_uncovered_database_text(
+    tmp_path, idx, payload, last_step, text, finding
+):
+    item = _ag_fixture(tmp_path, db_max=idx, db_payload=payload, last_step=last_step)
+    assert item.extra["body_status"] == "partial"
+    message = next(
+        m
+        for m in item.messages
+        if m.meta["source_locations"][0]["source_locator"].split("#")[-1].startswith("steps/")
+    )
+    assert message.text == text
+    assert any(entry.startswith(finding + ":") for entry in item.extra["findings"])
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"role":"assistant","content":["first block","second block"]}',
+        b"\x0a\x0bfirst block\x12\x0csecond block",
+    ],
+)
+def test_antigravity_recovers_middle_database_step_in_order(tmp_path, payload):
+    item = _ag_fixture(tmp_path, gap=True, db_max=1, db_payload=payload)
+    assert item.extra["body_status"] == "partial"
+    assert [m.text for m in item.messages[:5]] == [
+        "hello",
+        "first block",
+        "second block",
+        "answer",
+        "reasoning",
+    ]
+
+
+def _wire_text(field: int, value: bytes) -> bytes:
+    return bytes((field << 3 | 2, len(value))) + value
+
+
+@pytest.mark.parametrize(
+    "opaque",
+    [
+        "price five".encode(),
+        b"\x1b[31merror",
+        "👨‍👩".encode(),
+        "\ufeffbody".encode(),
+        "wide　space".encode(),
+        b"null\x00byte",
+        b"form\x0cfeed",
+        b"not utf-8\xff",
+        _wire_text(1, b"answer"),
+        b"\x08\x01",  # valid scalar wire framing
+        None,  # exercise the recursion bound
+    ],
+)
+def test_antigravity_matching_protobuf_leaf_cannot_hide_opaque_sibling(tmp_path, opaque):
+    if opaque is None:
+        opaque = b"unknown"
+        for _ in range(17):
+            opaque = _wire_text(1, opaque)
+    item = _ag_fixture(tmp_path, db_payload=_wire_text(1, b"answer") + _wire_text(2, opaque))
+    assert item.extra["body_status"] == "partial"
+    assert any(
+        f.startswith("protobuf_text_recovered_without_schema:") for f in item.extra["findings"]
+    )
+    assert any(m.meta.get("source_encoding") == "protobuf-wire" for m in item.messages)
+
+
+@pytest.mark.parametrize("role", ["assistant", "user"])
+def test_antigravity_json_mirror_requires_matching_role_and_channel(tmp_path, role):
+    item = _ag_fixture(tmp_path, db_payload=json.dumps({"role": role, "content": "answer"}))
+    channels = {(m.role, m.channel) for m in item.messages if m.text == "answer"}
+    if role == "user":
+        assert item.extra["body_status"] == "partial"
+        assert channels == {("assistant", "reply"), ("user", "typed")}
+    else:
+        assert item.extra["body_status"] == "full"
+        assert channels == {("assistant", "reply")}
+        assert [m.text for m in item.messages].count("answer") == 1
+
+
+@pytest.mark.parametrize(
+    ("database_order", "folds"),
+    [
+        (["alpha", "middle", "omega"], True),
+        (["alpha", "omega"], True),
+        (["omega", "middle", "alpha"], False),
+    ],
+    ids=["identical", "ordered-subset", "reordered"],
+)
+def test_antigravity_json_mirror_requires_ordered_blocks(tmp_path, database_order, folds):
+    transcript_order = ["alpha", "middle", "omega"]
+    item = _ag_fixture(
+        tmp_path,
+        db_payload=json.dumps({"role": "assistant", "content": database_order}),
+        last_step={"content": transcript_order, "thinking": "", "tool_calls": []},
+    )
+    texts = [m.text for m in item.messages[2:]]
+    if folds:
+        assert item.extra["body_status"] == "full"
+        assert texts == transcript_order
+    else:
+        assert item.extra["body_status"] == "partial"
+        assert any(f.startswith("uncovered_database_step:") for f in item.extra["findings"])
+        assert texts == transcript_order + database_order
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("content", ["answer", {"unsupported": "additional output"}]),
+        ("thinking", {"opaque": "reasoning"}),
+        ("content", {"text": "answer", "content": "another block"}),
+        ("content", {"text": "answer", "parts": [{"text": "another block"}]}),
+        ("content", {"parts": ["answer"], "content": "another block"}),
+        ("content", ["answer", {"type": "thinking", "content": "another block"}]),
+        ("thinking", [{"text": "reasoning", "content": "another block"}]),
+    ],
+)
+def test_antigravity_unrecognized_shapes_are_partial(tmp_path, field, value):
+    item = _ag_fixture(tmp_path, last_step={field: value})
+    assert item.extra["body_status"] == "partial"
+    assert any(f.startswith(f"unsupported_transcript_{field}:") for f in item.extra["findings"])
+    assert any(m.text == "answer" for m in item.messages)
+
+
+@pytest.mark.parametrize("tool_key", ["functionCall", "functionResponse"])
+@pytest.mark.parametrize("field", ["thinking", "content"])
+def test_antigravity_reasoning_with_tool_field_is_partial(tmp_path, tool_key, field):
+    tool = {tool_key: {"name": "example"}}
+    mixed = {"text": "reasoning", **tool}
+    last_step = (
+        {"thinking": [mixed], "content": ["answer", tool]}
+        if field == "thinking"
+        else {"content": ["answer", {"type": "reasoning", **mixed}, tool], "thinking": None}
+    )
+    item = _ag_fixture(tmp_path, last_step=last_step)
+    assert item.extra["body_status"] == "partial"
+    assert any(f.startswith(f"unsupported_transcript_{field}:") for f in item.extra["findings"])
+    assert any(m.channel == "thinking" and m.text == "reasoning" for m in item.messages)
+    assert any(
+        m.channel == "tool" and m.text == json.dumps(tool, sort_keys=True) for m in item.messages
+    )
+
+
+@pytest.mark.parametrize("chunk_failure", ["unreadable", "fifo", "symlink_loop"])
+def test_antigravity_chunk_failure_keeps_main_text(tmp_path, monkeypatch, chunk_failure):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    jsonl(transcript, [{"step_index": 0, "type": "PLANNER_RESPONSE", "content": "answer"}])
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    if chunk_failure == "fifo":
+        os.mkfifo(chunks / "00000000.jsonl")
+        finding = "transcript_chunk_not_regular_file"
+    elif chunk_failure == "symlink_loop":
+        (chunks / "00000000.jsonl").symlink_to("00000000.jsonl")
+        finding = "transcript_chunk_unreadable"
+    else:
+        original = Path.iterdir
+
+        def iterdir(path):
+            if path == chunks:
+                raise PermissionError("synthetic access denial")
+            return original(path)
+
+        monkeypatch.setattr(Path, "iterdir", iterdir)
+        finding = "transcript_chunk_directory_unreadable"
+
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert [m.text for m in item.messages] == ["answer"]
+    assert any(f.startswith(finding + ":") for f in item.extra["findings"])
+
+
+@pytest.mark.parametrize("legacy_reader", ["library-native@1.1.5", "library-native@1.1.6"])
+def test_antigravity_corrected_partial_replaces_legacy_false_full(tmp_path, legacy_reader):
+    db_payload = (
+        '{"role":"assistant","content":"database only"}'
+        if legacy_reader == "library-native@1.1.5"
+        else '{"role":"user","content":"answer"}'
+    )
+    fixed = _ag_fixture(tmp_path, db_payload=db_payload)
+    legacy = deepcopy(fixed)
+    legacy.provenance["reader"] = legacy_reader
+    legacy.extra.update(body_status="full", findings=[])
+    removed = legacy.messages.pop()
+    for source in legacy.extra["source_observations"]:
+        if source["source_path"].endswith(".db"):
+            source["mirror_coverage"] = (
+                "transcript_steps" if legacy_reader == "library-native@1.1.5" else "transcript_text"
+            )
+    with Library.create(tmp_path / "library.sqlite") as library:
+        first = library.put(legacy)
+        shorter = deepcopy(fixed)
+        shorter.messages.pop(0)
+        assert library.put(shorter, reconcile=True)["disposition"] == "lower_body_coverage"
+        library.put(fixed, observation_only=True)
+        second = library.put(fixed, reconcile=True)
+        assert second["changed"]
+        assert (
+            next(
+                snap
+                for snap in library.snapshots(first["uid"])
+                if snap["digest"] == second["digest"]
+            )["disposition"]
+            == "accepted_revision"
+        )
+        current = library.record(first["uid"])
+        assert current["extra"]["body_status"] == "partial"
+        assert current["messages"][-1]["text"] == removed.text
+        assert current["messages"][-1]["role"] == removed.role
+        assert not library.put(fixed, reconcile=True)["changed"]
+
+
+def test_antigravity_new_reader_corrects_false_full_even_without_new_messages(tmp_path):
+    fixed = _ag_fixture(tmp_path, last_step={"thinking": {"content": "unknown"}})
+    legacy = deepcopy(fixed)
+    legacy.provenance["reader"] = "library-native@1.1.6"
+    legacy.extra.update(body_status="full", findings=[])
+    with Library.create(tmp_path / "library.sqlite") as library:
+        library.put(legacy)
+        assert library.put(fixed, reconcile=True)["changed"]
+        assert library.record(fixed.uid)["extra"]["body_status"] == "partial"
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"db_max": 3}, {"summary_count": 4}, {"truncated": True}, {"gap": True}]
+)
+def test_antigravity_incomplete_evidence_stays_partial(tmp_path, kwargs):
+    item = _ag_fixture(tmp_path, **kwargs)
+    assert item.extra["body_status"] == "partial"
+    if kwargs.get("truncated"):
+        assert any(x.startswith("transcript_truncated_fields:") for x in item.extra["findings"])
+    if kwargs.get("gap"):
+        assert any(x.startswith("transcript_missing_steps:") for x in item.extra["findings"])
+
+
+def test_antigravity_joined_chunks_extend_main_and_preserve_generic_output(tmp_path):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    first = (
+        json.dumps(
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "q"}
+        )
+        + "\n"
+    )
+    second = (
+        json.dumps({"step_index": 1, "type": "GENERIC", "source": "MODEL", "content": "result"})
+        + "\n"
+    )
+    transcript.write_text(first)
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    data = (first + second).encode()
+    (chunks / "00000000.jsonl").write_bytes(data[:11])
+    (chunks / "00000001.jsonl").write_bytes(data[11:])
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "full"
+    assert [(m.role, m.text) for m in item.messages] == [("user", "q"), ("tool", "result")]
+    assert item.extra["source_observations"][0]["hash_scope"] == "ordered-chunk-bytes"
+    (chunks / "00000000.jsonl").write_bytes(b"different")
+    (tmp_path / "estate.sqlite").unlink()
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert any(x.startswith("transcript_chunk_mismatch:") for x in item.extra["findings"])
+
+
+def test_antigravity_duplicate_steps_and_chunk_gaps_are_partial(tmp_path):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    row = {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "q"}
+    raw = ((json.dumps(row) + "\n") * 2).encode()
+    transcript.write_bytes(raw)
+    chunks = transcript.parent / "chunks" / "transcript_full"
+    chunks.mkdir(parents=True)
+    (chunks / "00000000.jsonl").write_bytes(raw[:10])
+    (chunks / "00000002.jsonl").write_bytes(raw[10:])
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert {x.split(":", 1)[0] for x in item.extra["findings"]} >= {
+        "transcript_duplicate_step",
+        "transcript_chunk_sequence",
+    }
+
+
+def test_antigravity_unsupported_origin_and_type_are_not_full(tmp_path):
+    transcript = tmp_path / "brain" / "sid" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    transcript.parent.mkdir(parents=True)
+    jsonl(
+        transcript,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "source": "SYSTEM", "content": "parent"},
+            {"step_index": 1, "type": "FUTURE_STEP", "source": "MODEL", "content": "unknown"},
+        ],
+    )
+    item = next(iter_estate(estate(tmp_path, [("antigravity", "sid", transcript)])))
+    assert item.extra["body_status"] == "partial"
+    assert all(m.role == "system" for m in item.messages)
+    assert {x.split(":", 1)[0] for x in item.extra["findings"]} >= {
+        "unrecognized_user_origin",
+        "unsupported_transcript_step_type",
+    }

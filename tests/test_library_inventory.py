@@ -1962,3 +1962,68 @@ def test_claude_root_body_flags_unidentified_sidechain_records(tmp_path):
     (record,) = list(iter_estate(tmp_path / "out" / "session-corpus.db"))
     assert record.extra["body_status"] == "partial"
     assert any(f.startswith("sidechain_without_agent_identity") for f in record.extra["findings"])
+
+
+def test_antigravity_inventory_discovers_brain_transcripts(tmp_path):
+    root = tmp_path / "ag"
+    transcript = (
+        root / "brain" / "session-1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(
+        '{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"synthetic"}\n'
+    )
+    run_inventory(tmp_path, antigravity_sources=[root])
+    assert "session-1" in kinds(tmp_path, "antigravity")
+    assert any(
+        o[0] == str(transcript.resolve()) and o[1] == "transcript"
+        for o in observed(tmp_path, "antigravity")
+    )
+
+
+@pytest.mark.parametrize("via_census", [False, True])
+def test_antigravity_symlink_preserves_session_identity_and_checks_chunks_and_gaps(
+    tmp_path, via_census
+):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    target = jsonl(
+        logs / "saved-copy.jsonl",
+        [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "first"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "third"},
+        ],
+    )
+    transcript = logs / "transcript_full.jsonl"
+    transcript.symlink_to(target.name)
+    chunk = jsonl(
+        logs / "chunks" / "transcript_full" / "00000000.jsonl",
+        [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "different"},
+        ],
+    )
+    assert chunk.is_file()
+
+    if via_census:
+        census = root / "census.json"
+        census.write_text(
+            json.dumps(
+                {
+                    "root_path": str(root),
+                    "sessions": {"session-1": {"relative_path": str(transcript.relative_to(root))}},
+                }
+            )
+        )
+        run_inventory(tmp_path, antigravity_sources=[census])
+        assert (str(census), "sessions/session-1", "session-1") in observed(tmp_path, "antigravity")
+    else:
+        run_inventory(tmp_path, antigravity_sources=[root])
+        assert (str(transcript), "transcript", "session-1") in observed(tmp_path, "antigravity")
+    (item,) = iter_estate(tmp_path / "out" / "session-corpus.db")
+    assert item.source_id == "session-1"
+    assert item.extra["body_status"] == "partial"
+    assert [m.text for m in item.messages] == ["first", "third"]
+    assert {f.split(":", 1)[0] for f in item.extra["findings"]} == {
+        "transcript_missing_steps",
+        "transcript_chunk_mismatch",
+    }

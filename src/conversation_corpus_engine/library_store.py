@@ -28,7 +28,11 @@ from .archive_database import WORD_RE, fts_terms
 from .archive_model import Conversation, stable_uid
 from .credential_redaction import mask_conversation as mask_credentials_in
 from .library_blocks import split_blocks
-from .library_native import OPENCODE_V2_PARTS_READER
+from .library_native import (
+    ANTIGRAVITY_LEGACY_READERS,
+    ANTIGRAVITY_TRANSCRIPT_READER,
+    OPENCODE_V2_PARTS_READER,
+)
 from .library_passages import PASSAGE_LIMIT, PASSAGE_SCHEMA_SQL, index_passages, verify_passages
 from .web_capture import PROVIDER as WEB_CAPTURE_PROVIDER
 from .web_capture import capture_summary
@@ -444,6 +448,24 @@ def _extends_legacy_opencode_body(previous: dict[str, Any], payload: dict[str, A
     return all(any(candidate == message for candidate in remaining) for message in before)
 
 
+def _advances_antigravity_partial(previous: dict[str, Any], payload: dict[str, Any]) -> bool:
+    reader = previous["provenance"].get("reader")
+    if reader not in ANTIGRAVITY_LEGACY_READERS and reader != ANTIGRAVITY_TRANSCRIPT_READER:
+        return False
+    # Publish newly read turns even when coverage has regressed. Earlier readers
+    # could also overstate coverage without losing any rendered messages.
+    before = len(previous["messages"])
+    after = len(payload["messages"])
+    if after < before or (after == before and reader == ANTIGRAVITY_TRANSCRIPT_READER):
+        return False
+    # Preserve the order and multiplicity of the previously published messages.
+    remaining = _message_bodies(payload)
+    return all(
+        any(candidate == message for candidate in remaining)
+        for message in _message_bodies(previous)
+    )
+
+
 def _search_body(payload: dict[str, Any]) -> str:
     """The text ``record_fts`` holds for one stored payload."""
     body = "\n\n".join(dict.fromkeys(message["text"] for message in payload["messages"]))
@@ -716,7 +738,19 @@ class Library:
             # The legacy inline reader called some incomplete bodies full. An
             # additive repair can surface new replies alongside an honest gap.
             downgrade = not _extends_legacy_opencode_body(self.record(uid), payload)
-        if previous is not None and (observation_only or downgrade or (reconcile and observed)):
+        advance_partial = (
+            downgrade
+            and not observation_only
+            and conversation.provider == "antigravity"
+            and body_status == "partial"
+            and payload["provenance"].get("reader") == ANTIGRAVITY_TRANSCRIPT_READER
+            and _advances_antigravity_partial(self.record(uid), payload)
+        )
+        if (
+            previous is not None
+            and not advance_partial
+            and (observation_only or downgrade or (reconcile and observed))
+        ):
             disposition = (
                 "historical_snapshot"
                 if observation_only
@@ -799,6 +833,11 @@ class Library:
                 "INSERT OR IGNORE INTO snapshots VALUES (?,?,?,?)",
                 (uid, digest, body_status, "accepted_revision"),
             )
+            if advance_partial and observed:
+                self.connection.execute(
+                    "UPDATE snapshots SET disposition=? WHERE uid=? AND digest=?",
+                    ("accepted_revision", uid, digest),
+                )
             self._observations(uid, observations)
             self._store_capture_summary(payload, digest)
             record_rowid = self.connection.execute(
