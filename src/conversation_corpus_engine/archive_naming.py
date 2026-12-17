@@ -13,7 +13,8 @@ A name is a kind word followed by up to four more segments, joined by single hyp
   structural folder word `undated`; 4 adds the provider words of the families that are not web
   chat exports (the coding CLIs, notes, Drive, documents, agent memory and plans, local memory);
   5 adds the provider word `webcapture` (pages a capture tool fetched);
-  6 adds the provider word `imessage` (text messages a capture tool read).
+  6 adds the provider word `imessage` (text messages a capture tool read);
+  7 adds the provider word `jules` (saved coding task conversations).
 * scope: a provider word (see PROVIDER_SCOPES) or the word `all`.
 * subject: lowercase words `[a-z0-9]+` joined by hyphens, at most 32 characters. A subject is
   validated, never transformed: a title, prompt text or free text is not a subject.
@@ -48,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-NAMING_VERSION = 6
+NAMING_VERSION = 7
 
 MAX_NAME_LENGTH = 80
 MAX_SUBJECT_LENGTH = 32
@@ -84,6 +85,7 @@ PROVIDER_SCOPES: tuple[str, ...] = (
     "googledrive",
     "grok",
     "imessage",
+    "jules",
     "localmemory",
     "mistral",
     "notebooklm",

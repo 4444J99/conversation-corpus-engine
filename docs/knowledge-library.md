@@ -214,6 +214,7 @@ version and local file checks apply, and the candidate bodies do not need to be 
   "archives": ["/private/store/archive-all"],
   "snapshot_archives": [],
   "estate_databases": ["/private/inventory/session-corpus.db"],
+  "jules_exports": ["/private/exports/jules"],
   "documents": [{
     "id": "research",
     "root": "/private/research",
@@ -349,8 +350,18 @@ Contents pages contain up to 50 entries by default (100 maximum). A passage
 read returns 4,000 characters by default (16,000 maximum). Use the returned
 `next_offset` as `--offset` and, for a passage, `content_digest` as
 `--digest` to resume. The command reads the saved session directly, without
-network access, a new copy, or the main library's publication lock. Jules
-passages opened this way are outside unified search.
+network access, a new copy, or the main library's publication lock.
+
+To include saved Jules conversations in unified search, add each export root
+to the private source manifest's `jules_exports` list. The regular library
+builder and in-place refresh read the same completed session folders. They
+index one `jules` record per task ID with its request, replies, feedback and
+visible failures in export order. The source files and JSON locations stay
+attached to the record. An issue-sourced description inherits the Jules user
+role without being marked as typed by the account holder. Code patches and
+operational activity payloads stay in the export. Missing, malformed, or
+unreadable sources are reported as coverage gaps. Search with
+`cce library search "terms" --provider jules`.
 
 ## Web captures
 

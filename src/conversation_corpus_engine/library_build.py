@@ -24,6 +24,7 @@ from . import library_export
 from .archive_model import Conversation, sha256_file
 from .corpus_store import authorize_corpus_write
 from .library_documents import iter_documents
+from .library_jules import iter_jules_export
 from .library_lease import (
     DIRECTORY,
     POINTER,
@@ -68,6 +69,13 @@ _GENERATION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 _RECEIPT_TEMPORARY = re.compile(r"\.(?:report|sources|build-state)\.json\.[0-9a-f]{32}\.tmp")
 _HISTORY_TEMPORARY = re.compile(r"\.snapshot-[1-9][0-9]*-[0-9a-f]{12}\.json\.[0-9a-f]{32}\.tmp")
 _RESUME_KEYS = {"resume_generation", "resume_mode"}
+_PATH_SOURCES = (
+    "archives",
+    "snapshot_archives",
+    "estate_databases",
+    "web_captures",
+    "jules_exports",
+)
 _VOLATILE_DATABASE_FILES = {
     "library.sqlite",
     "library.sqlite-wal",
@@ -186,7 +194,7 @@ def _is_publishing_report(
 def _validate_manifest(manifest: dict[str, Any]) -> dict[str, int]:
     if not isinstance(manifest, dict) or manifest.get("schema") != SOURCES_SCHEMA:
         raise ValueError(f"source manifest must use {SOURCES_SCHEMA}")
-    for key in ("archives", "snapshot_archives", "estate_databases", "web_captures"):
+    for key in _PATH_SOURCES:
         values = manifest.get(key, [])
         if not isinstance(values, list) or any(
             not isinstance(value, str) or not Path(value).is_absolute() for value in values
@@ -207,16 +215,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> dict[str, int]:
         raise ValueError("unknown library resume mode")
     if resume_mode != "ingested" and resume_generation is None:
         raise ValueError("indexed/export resume mode requires resume_generation")
-    if resume_mode == "export" and any(
-        manifest.get(key)
-        for key in (
-            "archives",
-            "snapshot_archives",
-            "estate_databases",
-            "web_captures",
-            "documents",
-        )
-    ):
+    if resume_mode == "export" and any(manifest.get(key) for key in (*_PATH_SOURCES, "documents")):
         raise ValueError("export resume cannot include new source declarations")
     native_limit = manifest.get("native_max_source_bytes", 64 * 1024**2)
     if isinstance(native_limit, bool) or not isinstance(native_limit, int) or native_limit <= 0:
@@ -371,6 +370,14 @@ def _ingest_manifest(
                     "count": capture_report["findings_omitted"],
                 }
             )
+    for path in manifest.get("jules_exports", []):
+        count = 0
+        for item in iter_jules_export(
+            Path(path), findings=report["findings"], check_bound=check_bound
+        ):
+            accept(item)
+            count += 1
+        report["sources"].append({"kind": "jules_export", "path": path, "records": count})
     document_report: dict[str, Any] = {}
     for item in iter_documents(manifest.get("documents", []), report=document_report):
         accept(item)
@@ -441,11 +448,7 @@ def build_library(
         "generation-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
     )
     destination = store_root / DIRECTORY / "generations" / name
-    sources = [
-        Path(path)
-        for key in ("archives", "snapshot_archives", "estate_databases", "web_captures")
-        for path in manifest.get(key, [])
-    ]
+    sources = [Path(path) for key in _PATH_SOURCES for path in manifest.get(key, [])]
     sources.extend(Path(row["root"]).expanduser() for row in manifest.get("documents", []))
     resume_generation = (
         Path(manifest["resume_generation"]) if manifest.get("resume_generation") else None
@@ -943,11 +946,7 @@ def refresh_library(
             progress({**event, "elapsed_seconds": round(time.monotonic() - started, 3)})
 
     store_root = store_root.expanduser().absolute()
-    sources = [
-        Path(path)
-        for key in ("archives", "snapshot_archives", "estate_databases", "web_captures")
-        for path in manifest.get(key, [])
-    ]
+    sources = [Path(path) for key in _PATH_SOURCES for path in manifest.get(key, [])]
     sources.extend(Path(row["root"]).expanduser() for row in manifest.get("documents", []))
     root = store_root / DIRECTORY
     authorize_corpus_write(
