@@ -18,6 +18,7 @@ from .library_paths import _absolute, _no_symlinks
 
 MAX_CONTENTS = 100
 MAX_TEXT = 16_000
+_PARSER_BUFFER_BYTES = 4 * 1024**2
 _SESSION_ID = re.compile(r"[0-9]+")
 _TEXT_FIELDS = (
     ("userActivity", "feedbackGiven", "feedback", "user"),
@@ -83,7 +84,9 @@ def _load(path: Path, fields: dict[str, Any], *, array: bool = False) -> Iterato
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError(f"not a regular Jules export file: {path.name}")
-            events = iter(ijson.basic_parse(stream))
+            # Long escaped patch strings can span hundreds of megabytes. Larger reads
+            # keep the backend from repeatedly processing the same partial token.
+            events = iter(ijson.basic_parse(stream, buf_size=_PARSER_BUFFER_BYTES))
             first_event, _ = next(events)
             if array:
                 if first_event != "start_array":
