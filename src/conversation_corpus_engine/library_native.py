@@ -33,7 +33,9 @@ from .archive_model import Conversation, Message, to_iso
 READER = "library-native@1.1.2"
 OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
-ANTIGRAVITY_LEGACY_READERS = frozenset({"library-native@1.1.5", "library-native@1.1.6"})
+ANTIGRAVITY_LEGACY_READERS = frozenset(
+    {"library-native@1.1.2", "library-native@1.1.5", "library-native@1.1.6"}
+)
 ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.7"
 _AntigravityBlock = tuple[str, str, str]
 PROVIDERS = {
@@ -123,6 +125,7 @@ class _Body:
         self.opencode_v2_bodies: dict[tuple[str, str], dict[str, Message]] = defaultdict(dict)
         self.antigravity_transcript_seen = False
         self.antigravity_coverage: dict[int, Counter[_AntigravityBlock]] = {}
+        self.antigravity_steps: dict[str, int] = {}
 
     def finding(self, code: str, path: Path, detail: str = "") -> None:
         entry = f"{code}:{path}" + (f":{detail}" if detail else "")
@@ -145,6 +148,7 @@ class _Body:
         kind: str = "",
         ignore_blank: bool = False,
         covered_channels: frozenset[str] = frozenset(),
+        step_index: int | None = None,
     ) -> list[Message]:
         observed: list[Message] = []
         # Only an explicit native ID can prove replay across distinct sources.
@@ -193,6 +197,8 @@ class _Body:
                 meta=meta,
             )
             self.seen[(identity, signature)] = message
+            if step_index is not None:
+                self.antigravity_steps[message.id] = step_index
             self.messages.append(message)
             observed.append(message)
         return observed
@@ -636,7 +642,17 @@ def _cursor(records: list[tuple[int, dict[str, Any]]], path: Path, body: _Body) 
             body.finding("cursor_message_body_missing", path, str(line))
 
 
-_ANTIGRAVITY_TEXT_KEYS = {"content", "parts", "text", "thinking", "summary", "tool_calls", "error"}
+_ANTIGRAVITY_TEXT_KEYS = {
+    "content",
+    "parts",
+    "text",
+    "thinking",
+    "summary",
+    "tool_calls",
+    "error",
+    "functionCall",
+    "functionResponse",
+}
 
 
 def _antigravity_only_text_key(block: dict[str, Any], key: str) -> bool:
@@ -743,7 +759,9 @@ def _native_records(
                 thinking = record.get("thinking")
                 if not _antigravity_content_supported(content):
                     body.finding("unsupported_transcript_content", path, str(step))
-                observed = body.add(event, content, role, locator, kind="antigravity-content")
+                observed = body.add(
+                    event, content, role, locator, kind="antigravity-content", step_index=step
+                )
                 if not _antigravity_thinking_supported(thinking):
                     body.finding("unsupported_transcript_thinking", path, str(step))
                     thinking = (
@@ -762,6 +780,7 @@ def _native_records(
                         "assistant",
                         locator,
                         kind="antigravity-thinking",
+                        step_index=step,
                     )
                 if record.get("tool_calls"):
                     observed += body.add(
@@ -770,10 +789,16 @@ def _native_records(
                         "tool",
                         locator,
                         kind="antigravity-calls",
+                        step_index=step,
                     )
                 if record.get("error"):
                     observed += body.add(
-                        event, str(record["error"]), "system", locator, kind="antigravity-error"
+                        event,
+                        str(record["error"]),
+                        "system",
+                        locator,
+                        kind="antigravity-error",
+                        step_index=step,
                     )
                 if transcript is not None:
                     transcript[step] = Counter(
@@ -1285,6 +1310,7 @@ def _antigravity_database(
                         "system",
                         f"{path}#steps/{idx}/wire/{field_path}",
                         kind="protobuf-leaf",
+                        step_index=idx if valid_idx else None,
                     ):
                         recovered.meta.update(
                             source_encoding="protobuf-wire",
@@ -1317,7 +1343,13 @@ def _antigravity_database(
                 continue
             if body.antigravity_transcript_seen:
                 body.finding("uncovered_database_step", path, str(idx))
-            body.add({"id": f"step-{idx}"}, content, role, f"{path}#steps/{idx}")
+            body.add(
+                {"id": f"step-{idx}"},
+                content,
+                role,
+                f"{path}#steps/{idx}",
+                step_index=idx if valid_idx else None,
+            )
         if saw_row and remaining and len(body.findings) == before_findings:
             observation["mirror_coverage"] = "transcript_text"
     elif "conversation_summaries" in tables:
@@ -1609,6 +1641,14 @@ def iter_estate(
                 _read_source(Path(source).expanduser(), family, body, str(key))
             if body.opencode_v2_bodies:
                 _fold_opencode_v2_mirrors(body)
+            if body.antigravity_transcript_seen and body.antigravity_steps:
+                # Transcript observations are read first for mirror coverage. A
+                # stable sort merges recovered steps without moving unindexed evidence.
+                steps = body.antigravity_steps
+                indexed = iter(
+                    sorted((m for m in body.messages if m.id in steps), key=lambda m: steps[m.id])
+                )
+                body.messages = [next(indexed) if m.id in steps else m for m in body.messages]
             if not declared:
                 body.finding("no_declared_source", Path(database))
             status = (

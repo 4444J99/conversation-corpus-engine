@@ -1028,6 +1028,25 @@ def test_antigravity_keeps_uncovered_database_text(
     assert any(entry.startswith(finding + ":") for entry in item.extra["findings"])
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"role":"assistant","content":["first block","second block"]}',
+        b"\x0a\x0bfirst block\x12\x0csecond block",
+    ],
+)
+def test_antigravity_recovers_middle_database_step_in_order(tmp_path, payload):
+    item = _ag_fixture(tmp_path, gap=True, db_max=1, db_payload=payload)
+    assert item.extra["body_status"] == "partial"
+    assert [m.text for m in item.messages[:5]] == [
+        "hello",
+        "first block",
+        "second block",
+        "answer",
+        "reasoning",
+    ]
+
+
 def _wire_text(field: int, value: bytes) -> bytes:
     return bytes((field << 3 | 2, len(value))) + value
 
@@ -1091,6 +1110,25 @@ def test_antigravity_unrecognized_shapes_are_partial(tmp_path, field, value):
     assert item.extra["body_status"] == "partial"
     assert any(f.startswith(f"unsupported_transcript_{field}:") for f in item.extra["findings"])
     assert any(m.text == "answer" for m in item.messages)
+
+
+@pytest.mark.parametrize("tool_key", ["functionCall", "functionResponse"])
+@pytest.mark.parametrize("field", ["thinking", "content"])
+def test_antigravity_reasoning_with_tool_field_is_partial(tmp_path, tool_key, field):
+    tool = {tool_key: {"name": "example"}}
+    mixed = {"text": "reasoning", **tool}
+    last_step = (
+        {"thinking": [mixed], "content": ["answer", tool]}
+        if field == "thinking"
+        else {"content": ["answer", {"type": "reasoning", **mixed}, tool], "thinking": None}
+    )
+    item = _ag_fixture(tmp_path, last_step=last_step)
+    assert item.extra["body_status"] == "partial"
+    assert any(f.startswith(f"unsupported_transcript_{field}:") for f in item.extra["findings"])
+    assert any(m.channel == "thinking" and m.text == "reasoning" for m in item.messages)
+    assert any(
+        m.channel == "tool" and m.text == json.dumps(tool, sort_keys=True) for m in item.messages
+    )
 
 
 @pytest.mark.parametrize("chunk_failure", ["unreadable", "fifo", "symlink_loop"])
