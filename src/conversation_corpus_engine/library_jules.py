@@ -13,7 +13,7 @@ from typing import Any
 
 import ijson
 
-from .archive_model import Conversation, Message
+from .archive_model import Conversation, Message, to_iso
 from .library_paths import _absolute, _no_symlinks
 
 MAX_CONTENTS = 100
@@ -160,7 +160,10 @@ def _read_session(root: Path, session: str) -> tuple[dict[str, Any], list[dict[s
         raise ValueError("Jules session is missing or its export is incomplete")
     task_file, activity_file = folder / "session.json", folder / "activities.json"
     members = (marker, task_file, activity_file)
-    before = [_signature(path) for path in members]
+    try:
+        before = [_signature(path) for path in members]
+    except FileNotFoundError as error:
+        raise ValueError(f"missing Jules export file: {Path(error.filename).name}") from error
     (task,) = _load(task_file, _TASK_FIELDS)
     if task.get("id") != session:
         raise ValueError("Jules session identity does not match its export directory")
@@ -184,7 +187,7 @@ def _library_message(row: dict[str, Any], *, issue_task: bool) -> Message:
         role=role,
         channel="system" if imported else channel,
         text=row["text"],
-        ts=_string(row["timestamp"]),
+        ts=to_iso(row["timestamp"]),
         typed_chars=0 if imported else None,
         meta={
             "source": row["source"],
@@ -246,23 +249,26 @@ def iter_jules_export(
         check_bound()
         try:
             task, activities = _read_session(root, folder.name)
+            created = to_iso(task.get("createdAt"))
+            updated = to_iso(task.get("updatedAt"))
             messages = [
                 _library_message(row, issue_task=bool(task.get("githubIssueId")))
                 for row in _passages(task, activities)
             ]
-        except (ValueError, OSError):
+        except (ValueError, OSError, OverflowError):
             findings.append({"code": "jules_session_unavailable", "path": str(folder)})
             continue
-        extra = {"wing": "ai", "lane": "coding", "body_status": "full"}
+        extra: dict[str, Any] = {"wing": "ai", "lane": "coding", "body_status": "full"}
         if not messages:
             extra["body_status"] = "metadata_only"
+            extra["findings"] = ["jules_session_has_no_text"]
             findings.append({"code": "jules_session_has_no_text", "path": str(folder)})
         yield Conversation(
             provider="jules",
             source_id=folder.name,
             title=_string(task.get("title")) or _string(task.get("suggestedTitle")) or "Jules task",
-            created=_string(task.get("createdAt")),
-            updated=_string(task.get("updatedAt")),
+            created=created,
+            updated=updated,
             kind="session",
             messages=messages,
             provenance={

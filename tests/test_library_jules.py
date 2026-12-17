@@ -9,6 +9,7 @@ from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.library_build import build_library, publish_library
 from conversation_corpus_engine.library_commands import handle_library
 from conversation_corpus_engine.library_jules import read_jules
+from conversation_corpus_engine.library_store import Library
 
 
 @pytest.fixture
@@ -23,6 +24,7 @@ def jules_session(tmp_path: Path) -> Path:
                 "title": "Small task",
                 "description": "First request",
                 "githubIssueId": "123",
+                "createdAt": 1000,
             }
         )
     )
@@ -131,7 +133,12 @@ def test_build_search_and_read_saved_jules_passages(
     report = build_library(manifest, project_root=project, store_root=store)
     assert report["coverage_complete"]
     assert report["sources"][0] == {"kind": "jules_export", "path": str(export), "records": 1}
-    publish_library(Path(report["generation"]), project_root=project, store_root=store)
+    generation = Path(report["generation"])
+    publish_library(generation, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        indexed = library.record("jules-123")
+    assert indexed["created"] == "1970-01-01T00:16:40Z"
+    assert indexed["messages"][2]["ts"] == "1970-01-01T00:00:01Z"
 
     def run(*args: str) -> dict[str, Any]:
         options = build_parser().parse_args(["library", *args, "--store-root", str(store)])
