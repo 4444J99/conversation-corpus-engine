@@ -160,6 +160,24 @@ def _string(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _listed_ids(path: Path) -> set[str]:
+    try:
+        before = _signature(path)
+    except FileNotFoundError:
+        return set()
+    listed: set[str] = set()
+    for row in _load(path, {"id": None}, array=True):
+        session = row.get("id")
+        if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+            raise ValueError("invalid Jules session ID in export listing")
+        if session in listed:
+            raise ValueError("duplicate Jules session ID in export listing")
+        listed.add(session)
+    if _signature(path) != before:
+        raise ValueError("Jules export listing changed during read")
+    return listed
+
+
 def iter_jules_export(
     root: Path,
     *,
@@ -168,33 +186,27 @@ def iter_jules_export(
 ) -> Iterator[Conversation]:
     """Read completed task folders from one explicit export root."""
     sessions = root / "sessions"
-    _no_symlinks(sessions)
-    if not sessions.is_dir():
+    try:
+        _no_symlinks(sessions)
+        candidates = sorted(
+            entry for entry in sessions.iterdir() if _SESSION_ID.fullmatch(entry.name)
+        )
+    except FileNotFoundError:
         findings.append({"code": "jules_sessions_missing", "path": str(sessions)})
         return
-    candidates = sorted(entry for entry in sessions.iterdir() if _SESSION_ID.fullmatch(entry.name))
+    except (OSError, ValueError):
+        findings.append({"code": "jules_sessions_unavailable", "path": str(sessions)})
+        return
     if not candidates:
         findings.append({"code": "jules_export_empty", "path": str(sessions)})
     listing = root / "sessions.json"
-    if listing.exists() or listing.is_symlink():
-        try:
-            before = _signature(listing)
-            listed: set[str] = set()
-            for row in _load(listing, {"id": None}, array=True):
-                check_bound()
-                session = row.get("id")
-                if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
-                    raise ValueError("invalid Jules session ID in export listing")
-                if session in listed:
-                    raise ValueError("duplicate Jules session ID in export listing")
-                listed.add(session)
-            if _signature(listing) != before:
-                raise ValueError("Jules export listing changed during read")
-        except (ValueError, OSError):
-            findings.append({"code": "jules_listing_unavailable", "path": str(listing)})
-        else:
-            for missing in sorted(listed.difference(folder.name for folder in candidates)):
-                findings.append({"code": "jules_session_missing", "path": str(sessions / missing)})
+    try:
+        listed = _listed_ids(listing)
+    except (ValueError, OSError):
+        findings.append({"code": "jules_listing_unavailable", "path": str(listing)})
+    else:
+        for missing in sorted(listed.difference(folder.name for folder in candidates)):
+            findings.append({"code": "jules_session_missing", "path": str(sessions / missing)})
     for folder in candidates:
         check_bound()
         try:

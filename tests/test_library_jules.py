@@ -135,6 +135,15 @@ def test_build_search_and_read_saved_jules_passages(
     assert (answer["role"], answer["text"]) == ("assistant", "Café ready")
     assert not run("search", "excluded", "--provider", "jules")["hits"]
 
+    refused_export = tmp_path / "refused"
+    refused_export.mkdir()
+    (refused_export / "sessions").symlink_to(export / "sessions", target_is_directory=True)
+    mixed_manifest = {**manifest, "jules_exports": [str(refused_export), str(export)]}
+    mixed = build_library(mixed_manifest, project_root=project, store_root=store)
+    assert mixed["coverage_complete"] is False
+    assert mixed["accepted_observations"] == 1
+    assert [item["code"] for item in mixed["findings"]] == ["jules_sessions_unavailable"]
+
     activities = export / "sessions" / "123" / "activities.json"
     activities.write_bytes(activities.read_bytes() + b"[]")
     (export / "sessions.json").write_text('[{"id":"123"},{"id":"456"}]')
