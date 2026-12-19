@@ -1524,7 +1524,9 @@ def _read_source(
         text = raw.decode("utf-8")
         if base_suffix == ".jsonl":
             records = []
-            for number, line in enumerate(text.splitlines(), 1):
+            # JSONL framing uses LF (including CRLF), not Unicode text boundaries.
+            # A literal Unicode separator can occur inside a valid JSON string.
+            for number, line in enumerate(text.split("\n"), 1):
                 if not line.strip():
                     continue
                 try:
