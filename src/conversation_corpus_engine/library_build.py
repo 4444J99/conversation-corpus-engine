@@ -51,6 +51,7 @@ from .library_store import (
     digest_json,
 )
 from .library_vault import PROFILE_NONE, VAULT_PROFILES
+from .orca_journal_import import import_orca_journal_dialogues
 from .web_capture import DEFAULT_MAX_ROW_BYTES, iter_web_captures
 
 DEFAULT_VAULT_PROFILE = PROFILE_NONE
@@ -200,6 +201,21 @@ def _validate_manifest(manifest: dict[str, Any]) -> dict[str, int]:
             not isinstance(value, str) or not Path(value).is_absolute() for value in values
         ):
             raise ValueError(f"{key} must list explicit absolute source paths")
+    journals = manifest.get("orca_journals", [])
+    if not isinstance(journals, list) or any(
+        not isinstance(row, dict)
+        or set(row) != {"path", "journal_ids"}
+        or not isinstance(row.get("path"), str)
+        or not Path(row["path"]).is_absolute()
+        or not isinstance(row.get("journal_ids"), list)
+        or not row["journal_ids"]
+        or any(not isinstance(uid, str) or not uid.strip() for uid in row["journal_ids"])
+        or len(set(row["journal_ids"])) != len(row["journal_ids"])
+        for row in journals
+    ):
+        raise ValueError(
+            "orca_journals must declare absolute paths and unique nonempty journal IDs"
+        )
     row_limit = manifest.get("web_capture_max_row_bytes", DEFAULT_MAX_ROW_BYTES)
     if isinstance(row_limit, bool) or not isinstance(row_limit, int) or row_limit <= 0:
         raise ValueError("web_capture_max_row_bytes must be positive")
@@ -215,7 +231,9 @@ def _validate_manifest(manifest: dict[str, Any]) -> dict[str, int]:
         raise ValueError("unknown library resume mode")
     if resume_mode != "ingested" and resume_generation is None:
         raise ValueError("indexed/export resume mode requires resume_generation")
-    if resume_mode == "export" and any(manifest.get(key) for key in (*_PATH_SOURCES, "documents")):
+    if resume_mode == "export" and any(
+        manifest.get(key) for key in (*_PATH_SOURCES, "documents", "orca_journals")
+    ):
         raise ValueError("export resume cannot include new source declarations")
     native_limit = manifest.get("native_max_source_bytes", 64 * 1024**2)
     if isinstance(native_limit, bool) or not isinstance(native_limit, int) or native_limit <= 0:
@@ -378,6 +396,33 @@ def _ingest_manifest(
             accept(item)
             count += 1
         report["sources"].append({"kind": "jules_export", "path": path, "records": count})
+    for declaration in manifest.get("orca_journals", []):
+        check_bound()
+        count = 0
+        for record in import_orca_journal_dialogues(
+            Path(declaration["path"]), journal_ids=declaration["journal_ids"]
+        ):
+            check_bound()
+            if record.conversation is None:
+                report["findings"].append(
+                    {
+                        "code": "orca_journal_" + record.classification,
+                        "path": declaration["path"],
+                        "journal_id": record.journal_session_id,
+                    }
+                )
+                continue
+            # A journal captures visible dialogue, not the full native transcript.
+            record.conversation.extra["body_status"] = "partial"
+            accept(record.conversation, observation_only=True)
+            count += 1
+        report["sources"].append(
+            {
+                "kind": "orca_journal",
+                **declaration,
+                "records": count,
+            }
+        )
     document_report: dict[str, Any] = {}
     for item in iter_documents(manifest.get("documents", []), report=document_report):
         accept(item)
@@ -450,6 +495,7 @@ def build_library(
     destination = store_root / DIRECTORY / "generations" / name
     sources = [Path(path) for key in _PATH_SOURCES for path in manifest.get(key, [])]
     sources.extend(Path(row["root"]).expanduser() for row in manifest.get("documents", []))
+    sources.extend(Path(row["path"]) for row in manifest.get("orca_journals", []))
     resume_generation = (
         Path(manifest["resume_generation"]) if manifest.get("resume_generation") else None
     )
@@ -948,6 +994,7 @@ def refresh_library(
     store_root = store_root.expanduser().absolute()
     sources = [Path(path) for key in _PATH_SOURCES for path in manifest.get(key, [])]
     sources.extend(Path(row["root"]).expanduser() for row in manifest.get("documents", []))
+    sources.extend(Path(row["path"]) for row in manifest.get("orca_journals", []))
     root = store_root / DIRECTORY
     authorize_corpus_write(
         project_root=project_root,

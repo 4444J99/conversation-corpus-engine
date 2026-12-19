@@ -121,6 +121,7 @@ def prepare_resume(
     native_paths: list[str] = []
     capture_paths: list[str] = []
     jules_paths: list[str] = []
+    journal_sources: list[dict[str, Any]] = []
     for index, source in enumerate(sources):
         check()
         if not isinstance(source, dict):
@@ -144,6 +145,11 @@ def prepare_resume(
         elif kind == "jules_export" and index < len(sources) - 1:
             total += _count(source.get("records"), "Jules export records")
             jules_paths.append(source.get("path"))
+        elif kind == "orca_journal" and index < len(sources) - 1:
+            total += _count(source.get("records"), "Orca journal records")
+            journal_sources.append(
+                {"path": source.get("path"), "journal_ids": source.get("journal_ids")}
+            )
         elif kind == "documents" and index == len(sources) - 1:
             counts = source.get("report", {}).get("counts", {})
             total += _count(counts.get("ingested", 0), "documents ingested")
@@ -154,6 +160,8 @@ def prepare_resume(
         raise ValueError("resume native source collection differs from declared sources")
     if jules_paths != manifest.get("jules_exports", []):
         raise ValueError("resume Jules source collection differs from declared sources")
+    if journal_sources != manifest.get("orca_journals", []):
+        raise ValueError("resume Orca journal collection differs from declared sources")
     declared_captures = manifest.get("web_captures", [])
     if not isinstance(declared_captures, list) or any(
         not isinstance(path, str) or not Path(path).is_absolute() for path in declared_captures

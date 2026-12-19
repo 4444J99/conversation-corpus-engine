@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 from conversation_corpus_engine import app_cache_sqlite
+from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.credential_redaction import MARKER
+from conversation_corpus_engine.library_build import build_library
+from conversation_corpus_engine.library_store import Library
 from conversation_corpus_engine.orca_journal_import import (
     ABSENT,
     COMPLETED,
@@ -489,3 +492,27 @@ def test_snapshot_connection_closes_on_success_and_failure(
     (connection,) = opened
     with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
         connection.execute("SELECT 1")
+
+
+def test_library_intake_indexes_selected_journal_as_partial(tmp_path: Path) -> None:
+    database = tmp_path / "journal.sqlite"
+    _completed_fixture(database)
+    project, store = tmp_path / "project", tmp_path / "store"
+    project.mkdir()
+    store.mkdir()
+    register_corpus_store(project, store)
+    declaration = {"path": str(database), "journal_ids": [JOURNAL, FAILURE_JOURNAL]}
+    manifest = {"schema": "cce.library-sources.v1", "orca_journals": [declaration]}
+    report = build_library(manifest, project_root=project, store_root=store)
+    assert report["accepted_observations"] == 1
+    assert report["sources"][0] == {"kind": "orca_journal", **declaration, "records": 1}
+    assert report["findings"][0]["code"] == "orca_journal_launch_failure"
+    assert not report["coverage_complete"]
+    dialogue = import_orca_journal_dialogues(database, journal_ids=[JOURNAL])[0].conversation
+    assert dialogue is not None
+    uid = dialogue.uid
+    with Library(Path(report["generation"]) / "library.sqlite") as library:
+        record = library.record(uid)
+        assert record["extra"]["body_status"] == "partial"
+        assert [message["role"] for message in record["messages"]] == ["user", "assistant"]
+        assert record["messages"][1]["text"] == "filed"
