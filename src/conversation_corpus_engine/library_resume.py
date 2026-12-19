@@ -15,6 +15,10 @@ from typing import Any
 from .library_store import Library, candidate_evidence_fingerprint, canonical_json, digest_json
 from .web_capture import normalized_source_path
 
+SOURCES_SCHEMA = "cce.library-sources.v1"
+JOURNAL_SOURCES_SCHEMA = "cce.library-sources.v2"
+SOURCE_SCHEMAS = {SOURCES_SCHEMA, JOURNAL_SOURCES_SCHEMA}
+
 
 def _safe(path: Path) -> None:
     if any(part.is_symlink() for part in (path, *path.parents)):
@@ -90,7 +94,7 @@ def prepare_resume(
     if pointer() != current_pointer or report.get("base_pointer") != current_pointer:
         raise ValueError("resume base pointer differs from current publication")
     manifest, manifest_raw = _read(generation / "sources.json")
-    if manifest.get("schema") != "cce.library-sources.v1" or digest_json(manifest) != report.get(
+    if manifest.get("schema") not in SOURCE_SCHEMAS or digest_json(manifest) != report.get(
         "source_manifest_hash"
     ):
         raise ValueError("resume source manifest hash mismatch")
@@ -121,6 +125,7 @@ def prepare_resume(
     native_paths: list[str] = []
     capture_paths: list[str] = []
     jules_paths: list[str] = []
+    journal_sources: list[dict[str, Any]] = []
     for index, source in enumerate(sources):
         check()
         if not isinstance(source, dict):
@@ -144,6 +149,11 @@ def prepare_resume(
         elif kind == "jules_export" and index < len(sources) - 1:
             total += _count(source.get("records"), "Jules export records")
             jules_paths.append(source.get("path"))
+        elif kind == "orca_journal" and index < len(sources) - 1:
+            total += _count(source.get("records"), "Orca journal records")
+            journal_sources.append(
+                {"path": source.get("path"), "journal_ids": source.get("journal_ids")}
+            )
         elif kind == "documents" and index == len(sources) - 1:
             counts = source.get("report", {}).get("counts", {})
             total += _count(counts.get("ingested", 0), "documents ingested")
@@ -154,6 +164,8 @@ def prepare_resume(
         raise ValueError("resume native source collection differs from declared sources")
     if jules_paths != manifest.get("jules_exports", []):
         raise ValueError("resume Jules source collection differs from declared sources")
+    if journal_sources != manifest.get("orca_journals", []):
+        raise ValueError("resume Orca journal collection differs from declared sources")
     declared_captures = manifest.get("web_captures", [])
     if not isinstance(declared_captures, list) or any(
         not isinstance(path, str) or not Path(path).is_absolute() for path in declared_captures

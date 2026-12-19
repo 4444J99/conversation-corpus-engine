@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Collection, Mapping, Set
+from collections.abc import Collection, Iterator, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,6 +56,15 @@ def import_orca_journal_dialogues(
     *,
     journal_ids: Collection[str] | None = None,
 ) -> tuple[OrcaJournalRecord, ...]:
+    """Return a stable tuple of selected journal classifications."""
+    return tuple(iter_orca_journal_dialogues(database, journal_ids=journal_ids))
+
+
+def iter_orca_journal_dialogues(
+    database: Path,
+    *,
+    journal_ids: Collection[str] | None = None,
+) -> Iterator[OrcaJournalRecord]:
     """Import selected journals, or every journal session, in a stable order.
 
     Read a private snapshot including any pending WAL. Preserve ordered requests
@@ -72,19 +81,19 @@ def import_orca_journal_dialogues(
     elif journal_ids is not None:
         requested = tuple(dict.fromkeys(journal_ids))
     if requested == ():
-        return ()
+        return
 
     try:
         with snapshot(path) as connection:
             connection.row_factory = sqlite3.Row
             present = _session_ids(connection, requested)
             present_ids = set(present)
-            return tuple(
-                _import_session(connection, journal_id)
-                if journal_id in present_ids
-                else OrcaJournalRecord(ABSENT, journal_id, "", (), None, 0)
-                for journal_id in (requested if requested is not None else present)
-            )
+            for journal_id in requested if requested is not None else present:
+                yield (
+                    _import_session(connection, journal_id)
+                    if journal_id in present_ids
+                    else OrcaJournalRecord(ABSENT, journal_id, "", (), None, 0)
+                )
     except (SnapshotError, sqlite3.Error) as exc:
         raise OrcaJournalImportError("journal database snapshot could not be read") from exc
 

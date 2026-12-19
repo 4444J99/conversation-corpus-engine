@@ -8,7 +8,11 @@ from pathlib import Path
 import pytest
 
 from conversation_corpus_engine import app_cache_sqlite
+from conversation_corpus_engine.archive_model import Conversation, Message
+from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.credential_redaction import MARKER
+from conversation_corpus_engine.library_build import build_library, publish_library, refresh_library
+from conversation_corpus_engine.library_store import Library
 from conversation_corpus_engine.orca_journal_import import (
     ABSENT,
     COMPLETED,
@@ -489,3 +493,110 @@ def test_snapshot_connection_closes_on_success_and_failure(
     (connection,) = opened
     with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
         connection.execute("SELECT 1")
+
+
+def test_library_intake_indexes_selected_journal_as_partial(tmp_path: Path) -> None:
+    database = tmp_path / "journal.sqlite"
+    _completed_fixture(database)
+    project, store = tmp_path / "project", tmp_path / "store"
+    project.mkdir()
+    store.mkdir()
+    register_corpus_store(project, store)
+    declaration = {"path": str(database), "journal_ids": [JOURNAL, FAILURE_JOURNAL]}
+    manifest = {"schema": "cce.library-sources.v2", "orca_journals": [declaration]}
+    with pytest.raises(ValueError, match="Orca journal intake requires"):
+        build_library(
+            {**manifest, "schema": "cce.library-sources.v1"},
+            project_root=project,
+            store_root=store,
+        )
+    report = build_library(manifest, project_root=project, store_root=store)
+    assert report["accepted_observations"] == 1
+    assert report["sources"][0] == {"kind": "orca_journal", **declaration, "records": 1}
+    assert report["findings"][0]["code"] == "orca_journal_launch_failure"
+    assert not report["coverage_complete"]
+    dialogue = import_orca_journal_dialogues(database, journal_ids=[JOURNAL])[0].conversation
+    assert dialogue is not None
+    uid = dialogue.uid
+    with Library(Path(report["generation"]) / "library.sqlite") as library:
+        record = library.record(uid)
+        assert record["extra"]["body_status"] == "partial"
+        assert record["extra"]["body_reason"] == "journal_visible_dialogue_only"
+        assert [message["role"] for message in record["messages"]] == ["user", "assistant"]
+        assert record["messages"][1]["text"] == "filed"
+
+    generation = Path(report["generation"])
+    publish_library(generation, project_root=project, store_root=store)
+    inode = (generation / "library.sqlite").stat().st_ino
+    refreshed = refresh_library(manifest, project_root=project, store_root=store)
+    assert Path(refreshed["generation"]) == generation
+    assert (generation / "library.sqlite").stat().st_ino == inode
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid) == record
+
+    # A newer journal-only view can advance; a verified native record wins.
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "update journal_items set payload_json=? where session_id=? and ordinal=4",
+            (_message("assistant", "new journal reply", "unused")[3], JOURNAL),
+        )
+        connection.execute(
+            "update agent_session_records set record_json=json_set(record_json,'$.updatedAt',?) where session_id=?",
+            ("2026-12-17T08:10:09Z", JOURNAL),
+        )
+        connection.commit()
+    refresh_library(manifest, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "new journal reply"
+
+    # An unseen older view must not become the current record.
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "update journal_items set payload_json=? where session_id=? and ordinal=4",
+            (_message("assistant", "older unseen reply", "unused")[3], JOURNAL),
+        )
+        connection.execute(
+            "update agent_session_records set record_json=json_set(record_json,'$.updatedAt',?) where session_id=?",
+            ("2026-12-17T08:10:07Z", JOURNAL),
+        )
+        connection.commit()
+    refresh_library(manifest, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "new journal reply"
+
+    # A separate journal with the same native handle is another observation.
+    second_journal = "6303fae1-e954-4f0f-97be-e82e9f8b3928"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "insert into journal_items select ?, ordinal, item_id, kind, message_role, lifecycle_state, signed_out, hidden, sequence, payload_json from journal_items where session_id=?",
+            (second_journal, JOURNAL),
+        )
+        connection.execute(
+            "insert into agent_session_records select ?, json_set(record_json,'$.updatedAt',?) from agent_session_records where session_id=?",
+            (second_journal, "2026-12-17T08:10:10Z", JOURNAL),
+        )
+        connection.commit()
+    extras = {"path": str(database), "journal_ids": [JOURNAL, second_journal]}
+    refresh_library({**manifest, "orca_journals": [extras]}, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "new journal reply"
+
+    archive = tmp_path / "archive"
+    shard = archive / "provider-claudecode" / "collection-claudecode-conversations.jsonl"
+    shard.parent.mkdir(parents=True)
+    native = Conversation(
+        provider="claudecode",
+        source_id=NATIVE,
+        title="Native fixture",
+        messages=[
+            Message(role="user", text="native request"),
+            Message(role="assistant", text="native response"),
+        ],
+    )
+    shard.write_text(json.dumps(native.to_dict()) + "\n")
+    refresh_library(
+        {**manifest, "archives": [str(archive)]}, project_root=project, store_root=store
+    )
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "native response"
+        assert library.record(uid)["extra"]["body_status"] == "full"

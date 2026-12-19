@@ -363,6 +363,22 @@ operational activity payloads stay in the export. Missing, malformed, or
 unreadable sources are reported as coverage gaps. Search with
 `cce library search "terms" --provider jules`.
 
+## Reviewed Orca journals
+
+A `cce.library-sources.v2` private source manifest may include `orca_journals`,
+a list of declarations
+with an absolute journal database `path` and a nonempty `journal_ids` list of
+explicitly reviewed Orca session identifiers. Both candidate builds and in-place
+refresh use the existing read-only snapshot adapter for selected Claude dialogue.
+A completed visible dialogue is indexed under its verified native identity with
+partial body coverage. When a record already exists, the journal is retained as
+a historical observation, preserving the current native record. A newer journal
+view of the same journal can advance a journal-only current record if its
+visible message count does not decrease. Launch failures,
+missing sessions and unverified identities are reported as findings without
+creating a dialogue. The intake does not declare new source inventory or archive
+native sessions.
+
 ## Web captures
 
 A capture tool that fetches saved web pages writes *shards*: JSONL files with one row per page attempt. `cce library build` reads them through the `web_captures` key of the source manifest, the same intake as the other sources, so a saved page is searchable like a chat and is bounded, receipted and published the same way. The key lists absolute paths: a shard file, or a folder whose `*.jsonl` files (at any depth, symlinks never followed) are read in name order. Both `capture-shard.v1` pages and `wikipedia-article.v1` articles are supported. Select body shards explicitly; clip ledgers, receipt files, fetch logs and manifests are operational state, not page text. Intake does not fetch URLs.

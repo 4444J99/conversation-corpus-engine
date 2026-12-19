@@ -41,7 +41,14 @@ from .library_lease import (
     refresh_state_is_active as _refresh_state_is_active,
 )
 from .library_native import iter_estate
-from .library_resume import DISK_FLOOR, copy_qualified_database, prepare_resume
+from .library_resume import (
+    DISK_FLOOR,
+    JOURNAL_SOURCES_SCHEMA,
+    SOURCE_SCHEMAS,
+    SOURCES_SCHEMA,
+    copy_qualified_database,
+    prepare_resume,
+)
 from .library_store import (
     EVIDENCE_FINGERPRINT_SCHEMA,
     LIBRARY_SCHEMA,
@@ -51,10 +58,10 @@ from .library_store import (
     digest_json,
 )
 from .library_vault import PROFILE_NONE, VAULT_PROFILES
+from .orca_journal_import import iter_orca_journal_dialogues
 from .web_capture import DEFAULT_MAX_ROW_BYTES, iter_web_captures
 
 DEFAULT_VAULT_PROFILE = PROFILE_NONE
-SOURCES_SCHEMA = "cce.library-sources.v1"
 REPORT_SCHEMA = "cce.library-build.v1"
 SNAPSHOT_HISTORY_SCHEMA = "cce.library-snapshot-history.v1"
 HISTORY = "history"
@@ -192,14 +199,31 @@ def _is_publishing_report(
 
 
 def _validate_manifest(manifest: dict[str, Any]) -> dict[str, int]:
-    if not isinstance(manifest, dict) or manifest.get("schema") != SOURCES_SCHEMA:
-        raise ValueError(f"source manifest must use {SOURCES_SCHEMA}")
+    if not isinstance(manifest, dict) or manifest.get("schema") not in SOURCE_SCHEMAS:
+        raise ValueError(f"source manifest must use {SOURCES_SCHEMA} or {JOURNAL_SOURCES_SCHEMA}")
     for key in _PATH_SOURCES:
         values = manifest.get(key, [])
         if not isinstance(values, list) or any(
             not isinstance(value, str) or not Path(value).is_absolute() for value in values
         ):
             raise ValueError(f"{key} must list explicit absolute source paths")
+    journals = manifest.get("orca_journals", [])
+    if journals and manifest["schema"] != JOURNAL_SOURCES_SCHEMA:
+        raise ValueError(f"Orca journal intake requires {JOURNAL_SOURCES_SCHEMA}")
+    if not isinstance(journals, list) or any(
+        not isinstance(row, dict)
+        or set(row) != {"path", "journal_ids"}
+        or not isinstance(row.get("path"), str)
+        or not Path(row["path"]).is_absolute()
+        or not isinstance(row.get("journal_ids"), list)
+        or not row["journal_ids"]
+        or any(not isinstance(uid, str) or not uid.strip() for uid in row["journal_ids"])
+        or len(set(row["journal_ids"])) != len(row["journal_ids"])
+        for row in journals
+    ):
+        raise ValueError(
+            "orca_journals must declare absolute paths and unique nonempty journal IDs"
+        )
     row_limit = manifest.get("web_capture_max_row_bytes", DEFAULT_MAX_ROW_BYTES)
     if isinstance(row_limit, bool) or not isinstance(row_limit, int) or row_limit <= 0:
         raise ValueError("web_capture_max_row_bytes must be positive")
@@ -215,7 +239,9 @@ def _validate_manifest(manifest: dict[str, Any]) -> dict[str, int]:
         raise ValueError("unknown library resume mode")
     if resume_mode != "ingested" and resume_generation is None:
         raise ValueError("indexed/export resume mode requires resume_generation")
-    if resume_mode == "export" and any(manifest.get(key) for key in (*_PATH_SOURCES, "documents")):
+    if resume_mode == "export" and any(
+        manifest.get(key) for key in (*_PATH_SOURCES, "documents", "orca_journals")
+    ):
         raise ValueError("export resume cannot include new source declarations")
     native_limit = manifest.get("native_max_source_bytes", 64 * 1024**2)
     if isinstance(native_limit, bool) or not isinstance(native_limit, int) or native_limit <= 0:
@@ -378,6 +404,37 @@ def _ingest_manifest(
             accept(item)
             count += 1
         report["sources"].append({"kind": "jules_export", "path": path, "records": count})
+    for declaration in manifest.get("orca_journals", []):
+        check_bound()
+        count = 0
+        with contextlib.closing(
+            iter_orca_journal_dialogues(
+                Path(declaration["path"]), journal_ids=declaration["journal_ids"]
+            )
+        ) as records:
+            for record in records:
+                check_bound()
+                if record.conversation is None:
+                    report["findings"].append(
+                        {
+                            "code": "orca_journal_" + record.classification,
+                            "path": declaration["path"],
+                            "journal_id": record.journal_session_id,
+                        }
+                    )
+                    continue
+                # A journal captures visible dialogue, not the full native transcript.
+                record.conversation.extra["body_status"] = "partial"
+                record.conversation.extra["body_reason"] = "journal_visible_dialogue_only"
+                accept(record.conversation, observation_only=True, allow_journal_update=True)
+                count += 1
+        report["sources"].append(
+            {
+                "kind": "orca_journal",
+                **declaration,
+                "records": count,
+            }
+        )
     document_report: dict[str, Any] = {}
     for item in iter_documents(manifest.get("documents", []), report=document_report):
         accept(item)
@@ -450,6 +507,7 @@ def build_library(
     destination = store_root / DIRECTORY / "generations" / name
     sources = [Path(path) for key in _PATH_SOURCES for path in manifest.get(key, [])]
     sources.extend(Path(row["root"]).expanduser() for row in manifest.get("documents", []))
+    sources.extend(Path(row["path"]) for row in manifest.get("orca_journals", []))
     resume_generation = (
         Path(manifest["resume_generation"]) if manifest.get("resume_generation") else None
     )
@@ -690,9 +748,19 @@ def build_library(
                 report["status"] = resume["report"]["status"]
             else:
 
-                def accept(item: Conversation, *, observation_only: bool = False) -> None:
+                def accept(
+                    item: Conversation,
+                    *,
+                    observation_only: bool = False,
+                    allow_journal_update: bool = False,
+                ) -> None:
                     check_bound(record=True)
-                    change = library.put(item, reconcile=True, observation_only=observation_only)
+                    change = library.put(
+                        item,
+                        reconcile=True,
+                        observation_only=observation_only,
+                        allow_journal_update=allow_journal_update,
+                    )
                     report["accepted_observations"] += 1
                     if resume is not None:
                         report["new_observations"] += 1
@@ -892,7 +960,7 @@ def _published_manifest(generation: Path) -> dict[str, Any]:
     if sources_path.is_symlink() or not sources_path.is_file():
         raise ValueError("published library generation is missing sources.json")
     manifest = json.loads(sources_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schema") != SOURCES_SCHEMA:
+    if not isinstance(manifest, dict) or manifest.get("schema") not in SOURCE_SCHEMAS:
         raise ValueError("published sources.json is invalid")
     if (
         manifest.get("resume_generation") is not None
@@ -948,6 +1016,7 @@ def refresh_library(
     store_root = store_root.expanduser().absolute()
     sources = [Path(path) for key in _PATH_SOURCES for path in manifest.get(key, [])]
     sources.extend(Path(row["root"]).expanduser() for row in manifest.get("documents", []))
+    sources.extend(Path(row["path"]) for row in manifest.get("orca_journals", []))
     root = store_root / DIRECTORY
     authorize_corpus_write(
         project_root=project_root,
@@ -1218,9 +1287,19 @@ def refresh_library(
                 pending_before = library.pending_index_uids(check_callback=check_bound)
                 report["reindexed_from_interruption"] = len(pending_before)
 
-                def accept(item: Conversation, *, observation_only: bool = False) -> None:
+                def accept(
+                    item: Conversation,
+                    *,
+                    observation_only: bool = False,
+                    allow_journal_update: bool = False,
+                ) -> None:
                     check_bound(record=True)
-                    change = library.put(item, reconcile=True, observation_only=observation_only)
+                    change = library.put(
+                        item,
+                        reconcile=True,
+                        observation_only=observation_only,
+                        allow_journal_update=allow_journal_update,
+                    )
                     report["accepted_observations"] += 1
                     report["changed_records"] += int(change["changed"])
                     if change["changed"]:
