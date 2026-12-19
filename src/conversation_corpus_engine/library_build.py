@@ -414,6 +414,7 @@ def _ingest_manifest(
                 continue
             # A journal captures visible dialogue, not the full native transcript.
             record.conversation.extra["body_status"] = "partial"
+            record.conversation.extra["body_reason"] = "journal_visible_dialogue_only"
             accept(record.conversation, observation_only=True)
             count += 1
         report["sources"].append(

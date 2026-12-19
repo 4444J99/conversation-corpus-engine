@@ -10,7 +10,7 @@ import pytest
 from conversation_corpus_engine import app_cache_sqlite
 from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.credential_redaction import MARKER
-from conversation_corpus_engine.library_build import build_library
+from conversation_corpus_engine.library_build import build_library, publish_library, refresh_library
 from conversation_corpus_engine.library_store import Library
 from conversation_corpus_engine.orca_journal_import import (
     ABSENT,
@@ -514,5 +514,15 @@ def test_library_intake_indexes_selected_journal_as_partial(tmp_path: Path) -> N
     with Library(Path(report["generation"]) / "library.sqlite") as library:
         record = library.record(uid)
         assert record["extra"]["body_status"] == "partial"
+        assert record["extra"]["body_reason"] == "journal_visible_dialogue_only"
         assert [message["role"] for message in record["messages"]] == ["user", "assistant"]
         assert record["messages"][1]["text"] == "filed"
+
+    generation = Path(report["generation"])
+    publish_library(generation, project_root=project, store_root=store)
+    inode = (generation / "library.sqlite").stat().st_ino
+    refreshed = refresh_library(manifest, project_root=project, store_root=store)
+    assert Path(refreshed["generation"]) == generation
+    assert (generation / "library.sqlite").stat().st_ino == inode
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid) == record
