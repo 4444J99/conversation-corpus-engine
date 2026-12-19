@@ -540,8 +540,44 @@ def test_library_intake_indexes_selected_journal_as_partial(tmp_path: Path) -> N
             "update journal_items set payload_json=? where session_id=? and ordinal=4",
             (_message("assistant", "new journal reply", "unused")[3], JOURNAL),
         )
+        connection.execute(
+            "update agent_session_records set record_json=json_set(record_json,'$.updatedAt',?) where session_id=?",
+            ("2026-12-17T08:10:09Z", JOURNAL),
+        )
         connection.commit()
     refresh_library(manifest, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "new journal reply"
+
+    # An unseen older view must not become the current record.
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "update journal_items set payload_json=? where session_id=? and ordinal=4",
+            (_message("assistant", "older unseen reply", "unused")[3], JOURNAL),
+        )
+        connection.execute(
+            "update agent_session_records set record_json=json_set(record_json,'$.updatedAt',?) where session_id=?",
+            ("2026-12-17T08:10:07Z", JOURNAL),
+        )
+        connection.commit()
+    refresh_library(manifest, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "new journal reply"
+
+    # A separate journal with the same native handle is another observation.
+    second_journal = "6303fae1-e954-4f0f-97be-e82e9f8b3928"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "insert into journal_items select ?, ordinal, item_id, kind, message_role, lifecycle_state, signed_out, hidden, sequence, payload_json from journal_items where session_id=?",
+            (second_journal, JOURNAL),
+        )
+        connection.execute(
+            "insert into agent_session_records select ?, json_set(record_json,'$.updatedAt',?) from agent_session_records where session_id=?",
+            (second_journal, "2026-12-17T08:10:10Z", JOURNAL),
+        )
+        connection.commit()
+    extras = {"path": str(database), "journal_ids": [JOURNAL, second_journal]}
+    refresh_library({**manifest, "orca_journals": [extras]}, project_root=project, store_root=store)
     with Library(generation / "library.sqlite") as library:
         assert library.record(uid)["messages"][1]["text"] == "new journal reply"
 

@@ -448,6 +448,27 @@ def _extends_legacy_opencode_body(previous: dict[str, Any], payload: dict[str, A
     return all(any(candidate == message for candidate in remaining) for message in before)
 
 
+def _advances_orca_journal(previous: dict[str, Any], payload: dict[str, Any]) -> bool:
+    old, new = previous["provenance"], payload["provenance"]
+    if old.get("adapter") != "orca-journal-v1" or old.get("journal_session_id") != new.get(
+        "journal_session_id"
+    ):
+        return False
+    old_messages, new_messages = previous["messages"], payload["messages"]
+    if len(new_messages) < len(old_messages):
+        return False
+    old_updated, new_updated = previous["updated"], payload["updated"]
+    if new_updated and new_updated > old_updated:
+        return True
+    # The journal adapter normalizes dates to whole seconds. A strict append
+    # can arrive in the same second or without a usable session update time.
+    return (
+        new_updated == old_updated
+        and len(new_messages) > len(old_messages)
+        and new_messages[: len(old_messages)] == old_messages
+    )
+
+
 def _advances_antigravity_partial(previous: dict[str, Any], payload: dict[str, Any]) -> bool:
     reader = previous["provenance"].get("reader")
     if reader not in ANTIGRAVITY_LEGACY_READERS and reader != ANTIGRAVITY_TRANSCRIPT_READER:
@@ -739,7 +760,7 @@ class Library:
             and observation_only
             and allow_journal_update
             and payload["provenance"].get("adapter") == "orca-journal-v1"
-            and self.record(uid)["provenance"].get("adapter") == "orca-journal-v1"
+            and _advances_orca_journal(self.record(uid), payload)
         ):
             observation_only = False
         downgrade = previous is not None and quality[body_status] < quality[previous["body_status"]]

@@ -373,7 +373,8 @@ refresh use the existing read-only snapshot adapter for selected Claude dialogue
 A completed visible dialogue is indexed under its verified native identity with
 partial body coverage. When a record already exists, the journal is retained as
 a historical observation, preserving the current native record. A newer journal
-view can advance a journal-only current record. Launch failures,
+view of the same journal can advance a journal-only current record if its
+visible message count does not decrease. Launch failures,
 missing sessions and unverified identities are reported as findings without
 creating a dialogue. The intake does not declare new source inventory or archive
 native sessions.
