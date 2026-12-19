@@ -10,6 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from conversation_corpus_engine import library_native
+from conversation_corpus_engine.corpus_store import register_corpus_store
+from conversation_corpus_engine.library_build import (
+    build_library,
+    publish_library,
+    refresh_library,
+)
 from conversation_corpus_engine.library_native import _protobuf_strings, iter_estate
 from conversation_corpus_engine.library_store import Library
 
@@ -369,6 +376,58 @@ def test_claude_blocks_preserve_tool_thinking_and_parent_metadata(tmp_path):
     assert [m.channel for m in item.messages] == ["reply", "thinking", "tool", "tool"]
     assert item.messages[0].meta["parent_id"] == "p"
     assert item.messages[0].meta["sidechain"] is True
+
+
+def test_claude_jsonl_unicode_separators_recover_partial_revision(tmp_path, monkeypatch):
+    question = "before\u0085next\u2028line\u2029paragraph"
+    turns = [("user", "first"), ("assistant", question), ("user", "last")]
+    rows = [
+        {
+            "type": role,
+            "uuid": str(index),
+            "sessionId": "s",
+            "message": {"role": role, "content": [{"type": "text", "text": text}]},
+        }
+        for index, (role, text) in enumerate(turns)
+    ]
+    source = tmp_path / "claude.jsonl"
+    raw = ("\r\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\r\n").encode()
+    source.write_bytes(raw)
+    inventory = estate(tmp_path, [("claude", "s", source)])
+    manifest = {"schema": "cce.library-sources.v1", "estate_databases": [str(inventory)]}
+    project, store = tmp_path / "project", tmp_path / "store"
+    project.mkdir()
+    store.mkdir()
+    register_corpus_store(project, store)
+
+    read_bytes = library_native.read_native_source_bytes
+
+    def legacy_boundaries(path, limit):
+        data, digest = read_bytes(path, limit)
+        return "\n".join(data.decode().splitlines()).encode(), digest
+
+    # Reproduce the old parser's effective input and source digest without editing the file.
+    with monkeypatch.context() as patch:
+        patch.setattr(library_native, "read_native_source_bytes", legacy_boundaries)
+        built = build_library(manifest, project_root=project, store_root=store)
+    generation = Path(built["generation"])
+    publish_library(generation, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        uid = library.connection.execute("SELECT uid FROM records").fetchone()[0]
+        before = library.record(uid)
+        assert before["extra"]["body_status"] == "partial"
+        assert [m["text"] for m in before["messages"]] == ["first", "last"]
+
+    result = refresh_library(manifest, project_root=project, store_root=store)
+    assert result["snapshot"] == 2
+    with Library(generation / "library.sqlite") as library:
+        after = library.record(uid)
+        assert after["extra"]["body_status"] == "full"
+        assert not after["extra"]["findings"]
+        assert [(m["role"], m["text"]) for m in after["messages"]] == turns
+        assert after["provenance"]["source_sha256"] == before["provenance"]["source_sha256"]
+        assert len(library.history(uid)) == 2
+    assert source.read_bytes() == raw
 
 
 def test_gemini_census_resolves_relative_path_and_patch_messages(tmp_path):
