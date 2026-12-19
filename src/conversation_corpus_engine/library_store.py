@@ -684,7 +684,12 @@ class Library:
             self._owned_sql_handler = previous
 
     def put(
-        self, conversation: Conversation, *, reconcile: bool = False, observation_only: bool = False
+        self,
+        conversation: Conversation,
+        *,
+        reconcile: bool = False,
+        observation_only: bool = False,
+        allow_journal_update: bool = False,
     ) -> dict[str, Any]:
         self._write()
         mask_credentials_in(conversation)
@@ -727,6 +732,16 @@ class Library:
             "SELECT 1 FROM snapshots WHERE uid=? AND digest=?", (uid, digest)
         ).fetchone()
         quality = {"metadata_only": 0, "partial": 1, "full": 2}
+        # A newer journal-only observation can supersede an earlier journal-only
+        # view, including one left by an interrupted refresh. Native records win.
+        if (
+            previous is not None
+            and observation_only
+            and allow_journal_update
+            and payload["provenance"].get("adapter") == "orca-journal-v1"
+            and self.record(uid)["provenance"].get("adapter") == "orca-journal-v1"
+        ):
+            observation_only = False
         downgrade = previous is not None and quality[body_status] < quality[previous["body_status"]]
         if (
             downgrade

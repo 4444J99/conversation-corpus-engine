@@ -171,3 +171,22 @@ def test_cow_admission_includes_mutation_reserve_and_preserves_existing_destinat
     with pytest.raises(FileExistsError):
         library_resume.copy_qualified_database(source, destination, max_output_bytes=budget)
     assert destination.read_bytes() == b"preserved"
+
+
+def test_journal_resume_receipt_binds_selected_identities(tmp_path):
+    generation, state = candidate(tmp_path)
+    manifest_path = generation / "sources.json"
+    manifest = json.loads(manifest_path.read_text())
+    declaration = {"path": "/native/journal.sqlite", "journal_ids": ["reviewed-dialogue"]}
+    manifest.update(schema="cce.library-sources.v2", orca_journals=[declaration])
+    manifest_path.write_text(json.dumps(manifest))
+    report = state["report"]
+    report["source_manifest_hash"] = digest_json(manifest)
+    report["sources"].insert(-1, {"kind": "orca_journal", **declaration, "records": 1})
+    report["accepted_observations"] += 1
+    rewrite(generation, state)
+    assert prepare_resume(generation, tmp_path, None, 1024**2)["report"] == report
+    report["sources"][-2]["journal_ids"] = ["unreviewed-dialogue"]
+    rewrite(generation, state)
+    with pytest.raises(ValueError, match="resume Orca journal collection differs"):
+        prepare_resume(generation, tmp_path, None, 1024**2)

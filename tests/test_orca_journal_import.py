@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from conversation_corpus_engine import app_cache_sqlite
+from conversation_corpus_engine.archive_model import Conversation, Message
 from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.credential_redaction import MARKER
 from conversation_corpus_engine.library_build import build_library, publish_library, refresh_library
@@ -502,7 +503,13 @@ def test_library_intake_indexes_selected_journal_as_partial(tmp_path: Path) -> N
     store.mkdir()
     register_corpus_store(project, store)
     declaration = {"path": str(database), "journal_ids": [JOURNAL, FAILURE_JOURNAL]}
-    manifest = {"schema": "cce.library-sources.v1", "orca_journals": [declaration]}
+    manifest = {"schema": "cce.library-sources.v2", "orca_journals": [declaration]}
+    with pytest.raises(ValueError, match="Orca journal intake requires"):
+        build_library(
+            {**manifest, "schema": "cce.library-sources.v1"},
+            project_root=project,
+            store_root=store,
+        )
     report = build_library(manifest, project_root=project, store_root=store)
     assert report["accepted_observations"] == 1
     assert report["sources"][0] == {"kind": "orca_journal", **declaration, "records": 1}
@@ -526,3 +533,34 @@ def test_library_intake_indexes_selected_journal_as_partial(tmp_path: Path) -> N
     assert (generation / "library.sqlite").stat().st_ino == inode
     with Library(generation / "library.sqlite") as library:
         assert library.record(uid) == record
+
+    # A newer journal-only view can advance; a verified native record wins.
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(
+            "update journal_items set payload_json=? where session_id=? and ordinal=4",
+            (_message("assistant", "new journal reply", "unused")[3], JOURNAL),
+        )
+        connection.commit()
+    refresh_library(manifest, project_root=project, store_root=store)
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "new journal reply"
+
+    archive = tmp_path / "archive"
+    shard = archive / "provider-claudecode" / "collection-claudecode-conversations.jsonl"
+    shard.parent.mkdir(parents=True)
+    native = Conversation(
+        provider="claudecode",
+        source_id=NATIVE,
+        title="Native fixture",
+        messages=[
+            Message(role="user", text="native request"),
+            Message(role="assistant", text="native response"),
+        ],
+    )
+    shard.write_text(json.dumps(native.to_dict()) + "\n")
+    refresh_library(
+        {**manifest, "archives": [str(archive)]}, project_root=project, store_root=store
+    )
+    with Library(generation / "library.sqlite") as library:
+        assert library.record(uid)["messages"][1]["text"] == "native response"
+        assert library.record(uid)["extra"]["body_status"] == "full"

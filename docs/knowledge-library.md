@@ -365,13 +365,15 @@ unreadable sources are reported as coverage gaps. Search with
 
 ## Reviewed Orca journals
 
-The private source manifest may include `orca_journals`, a list of declarations
+A `cce.library-sources.v2` private source manifest may include `orca_journals`,
+a list of declarations
 with an absolute journal database `path` and a nonempty `journal_ids` list of
 explicitly reviewed Orca session identifiers. Both candidate builds and in-place
 refresh use the existing read-only snapshot adapter for selected Claude dialogue.
 A completed visible dialogue is indexed under its verified native identity with
 partial body coverage. When a record already exists, the journal is retained as
-a historical observation, preserving the current native record. Launch failures,
+a historical observation, preserving the current native record. A newer journal
+view can advance a journal-only current record. Launch failures,
 missing sessions and unverified identities are reported as findings without
 creating a dialogue. The intake does not declare new source inventory or archive
 native sessions.
