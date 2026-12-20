@@ -50,6 +50,13 @@ or different owner's span does not admit it. Role and channel are irrelevant to
 this decision. Owner text surrounding a quote and agent text saved inside a note
 can therefore remain distinct without changing their raw source.
 
+Rule-derived assertions carry `cce.attribution-rules@<version>:rule:<id>` evidence.
+Strict profile readers require every such evidence item to name the current rules
+version, even when a saved annotation still has `profile_eligible: true`. Earlier
+annotations remain readable as assertions and need regeneration to enter a new
+strict profile. Independently supplied evidence without a rule version keeps the
+same eligibility conditions.
+
 ## Strict profiles and compatibility
 
 `cce corpus persona-extract --persona rob --source-corpus /private/transcripts

@@ -10,6 +10,7 @@ import hashlib
 from typing import Any
 
 ATTRIBUTION_SCHEMA = "cce.span-attribution.v1"
+RULES_VERSION = "cce.attribution-rules@13"
 ASSURANCE = "attributed_assertions_not_independent_verification"
 AUTHORS = frozenset({"owner", "agent", "third_party", "unknown"})
 ASSERTION_STATUSES = frozenset({"asserted", "disputed", "retracted"})
@@ -118,11 +119,16 @@ def attributed_spans(text: str, annotation: dict[str, Any] | None = None) -> lis
 
 
 def owner_profile_eligible(span: dict[str, Any], owner_id: str) -> bool:
-    """Only explicit evidenced assertions by this owner may enter a strict profile."""
+    """Require current rule-derived evidence or an explicit independent assertion."""
     return (
         span["author"] == "owner"
         and span["author_id"] == owner_id
         and span["assertion_status"] == "asserted"
         and bool(span["evidence"])
+        and all(
+            not item.startswith("cce.attribution-rules@")
+            or item.startswith(f"{RULES_VERSION}:rule:")
+            for item in span["evidence"]
+        )
         and span["profile_eligible"] is True
     )
