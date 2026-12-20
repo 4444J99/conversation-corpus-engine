@@ -48,12 +48,10 @@ from typing import TYPE_CHECKING, Any
 
 from .archive_provenance import INJECTED_TAGS, classify_user_turn
 from .archive_read_library import FAMILIES
-from .attribution import ATTRIBUTION_SCHEMA, text_digest
+from .attribution import ATTRIBUTION_SCHEMA, RULES_VERSION, text_digest
 
 if TYPE_CHECKING:
     from .origin_hints import OriginHints
-
-RULES_VERSION = "cce.attribution-rules@12"
 
 OWNER = "owner"
 AGENT = "agent"

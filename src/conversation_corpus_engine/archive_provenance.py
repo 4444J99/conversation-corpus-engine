@@ -121,6 +121,9 @@ HARNESS_PREFIXES: tuple[str, ...] = (
     "You are a subagent spawned by another session.",
     "You are a worker in the autonomous development team.",
     "[Scheduled prompt #",
+    # Plain-text schedule dispatch preambles also occupy user-role messages.
+    "You were started by a schedule, not by a person.",
+    "You were started by a schedule. Nobody is watching and nobody will answer a question.",
     "[PR COMMENT FIX REQUEST",
     "[PR CHECK FIX REQUEST",
     "[structured-output-enforce]",

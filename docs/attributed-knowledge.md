@@ -50,6 +50,13 @@ or different owner's span does not admit it. Role and channel are irrelevant to
 this decision. Owner text surrounding a quote and agent text saved inside a note
 can therefore remain distinct without changing their raw source.
 
+Rule-derived assertions carry `cce.attribution-rules@<version>:rule:<id>` evidence.
+Strict profile readers require every such evidence item to name the current rules
+version, even when a saved annotation still has `profile_eligible: true`. Earlier
+annotations remain readable as assertions and need regeneration to enter a new
+strict profile. Independently supplied evidence without a rule version keeps the
+same eligibility conditions.
+
 ## Strict profiles and compatibility
 
 `cce corpus persona-extract --persona rob --source-corpus /private/transcripts
@@ -472,7 +479,7 @@ published library generation. A provider's `user` role is not proof that the own
 span: injected system text, command output and tool results sit inside user turns, pasted logs,
 quotes, tables, emails and code are not the owner's prose, an assistant's answer can be pasted
 back into a turn, and AI-written skill and instruction files are filed under documents. The
-engine (`conversation_corpus_engine.attribution_rules`, version `cce.attribution-rules@12`)
+engine (`conversation_corpus_engine.attribution_rules`, version `cce.attribution-rules@13`)
 therefore labels a span `owner` only when an owner-granting rule claims it and no other rule
 does. When a rule is ambiguous the text becomes `unknown` or a non-owner class, never owner.
 **No rule is profile-eligible until the precision gate below is met**, and every span the
@@ -497,10 +504,10 @@ annotations, the census and the sample; it does not abort the run.
 
 ### Rules version
 
-The version string (`cce.attribution-rules@12`) names the rule semantics and every artifact carries
+The version string (`cce.attribution-rules@13`) names the rule semantics and every artifact carries
 it: span ids (so a span id from another version never matches), the annotation evidence
-(`cce.attribution-rules@12:rule:<id>`), the rows of review samples and the rows of the review
-ledger. When the rules or the gate change meaning the version is bumped (`@12` files a chat message marked `meta.from_me: false` as `third_party` (rule `other_participant`); `@11` lets git-history
+(`cce.attribution-rules@13:rule:<id>`), the rows of review samples and the rows of the review
+ledger. When the rules or the gate change meaning the version is bumped (`@13` recognizes schedule-generated CLI user turns as harness text; `@12` files a chat message marked `meta.from_me: false` as `third_party` (rule `other_participant`); `@11` lets git-history
 hints decide a document's origin, see [Git history hints](#git-history-hints); they only remove
 owner credit; `@10` extends the
 document path conventions, see [Document path conventions](#document-path-conventions); it only
@@ -527,7 +534,7 @@ so no higher rule can lose a character to an owner claim.
 
 | # | Rule id | Class | Decides |
 |---|---------|-------|---------|
-| 0 | `third_party_origin` | third_party | every message of a record from a third-party provider: the fetched web pages of the `webcapture` family ([web captures](knowledge-library.md#web-captures)). The stripped, case-folded provider alone decides, including a directly constructed rule input; kind and wing cannot bypass it. It runs before every other rule, whatever the role, channel, typed count, URL or text, so nothing of a saved page is ever `owner` or `agent`. Current semantics are `cce.attribution-rules@12`; earlier review rows remain preserved and are reported as stale |
+| 0 | `third_party_origin` | third_party | every message of a record from a third-party provider: the fetched web pages of the `webcapture` family ([web captures](knowledge-library.md#web-captures)). The stripped, case-folded provider alone decides, including a directly constructed rule input; kind and wing cannot bypass it. It runs before every other rule, whatever the role, channel, typed count, URL or text, so nothing of a saved page is ever `owner` or `agent`. Current semantics are `cce.attribution-rules@13`; earlier review rows remain preserved and are reported as stale |
 | 1 | `other_participant` | third_party | a chat message its capture marks as sent by someone else: `meta.from_me` is exactly `false` (the Messages capture writes it for every message the owner did not send). A chat capture files every message as a typed `user` turn because the row format has no role for another person, so without this rule the owner rules would claim a friend's words. A missing or non-boolean flag proves nothing and leaves the message to the later rules. Added in `@12` |
 | 2 | `agent_family` | agent | assistant, model, tool and system turns of every provider; user turns on a machine channel; provider metadata naming an agent; a coding CLI's subagent prompts and turns that `archive_provenance.classify_user_turn` calls harness text |
 | 3 | `document_origin` | agent | a record whose provenance says an agent produced it (`agent_authored`, `generated_by`, ...), the agent memory and plan families, agent instruction or skill files by file name or folder (base names such as `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `*.mdc`; agent dot-folders; and since `@10` a `skills` folder, `intake/memory`, `TASKS.md` and a file name that holds an AI name, see [Document path conventions](#document-path-conventions)), and for documents, notes and plans a generated-by footer, co-author line or skill frontmatter anywhere in the text |
@@ -835,7 +842,7 @@ already reads: `source` is the exact canonical reference without offsets and `at
 `cce.span-attribution.v1` annotation whose spans are the non-unknown spans (uncovered text is
 unknown by the contract). Messages whose id is empty or not unique in their sequence cannot be
 referenced exactly and are counted, not annotated. The file holds offsets, ids and evidence
-(`cce.attribution-rules@12:rule:<id>`, `stratum:<S|M|L>`, `span:<id>`, and `owner_verdict:<verdict>`
+(`cce.attribution-rules@13:rule:<id>`, `stratum:<S|M|L>`, `span:<id>`, and `owner_verdict:<verdict>`
 for a span the owner answered), no message text. A span the owner answered also carries
 `owner_verdict` as a key of its own. Owner spans carry `--owner-id` as `author_id`; without it no
 span can reach a strict profile.

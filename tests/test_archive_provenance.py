@@ -69,6 +69,8 @@ def test_plain_text_templates_the_harness_writes_are_machine() -> None:
         "You are a worker in the autonomous development team. Your mission: investigate",
         "# FLAME — the Continuity Kernel\n\n> This file is the portable *self* of VLTIMA.",
         "[Scheduled prompt #1]\nRun the next bounded slice of the github-universe mission",
+        "You were started by a schedule, not by a person. Check the queue.",
+        "You were started by a schedule. Nobody is watching and nobody will answer a question. Check the queue.",
         "[PR COMMENT FIX REQUEST - BATCH]\nYou must use task subagents to perform this request.",
         "[PR CHECK FIX REQUEST]\nYou must use a task subagent to perform this request.",
         "[structured-output-enforce] You MUST call the StructuredOutput tool to complete this request. Call this tool now.",

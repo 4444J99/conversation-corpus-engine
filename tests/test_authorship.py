@@ -15,7 +15,7 @@ from conversation_corpus_engine.attributed_knowledge import (
     resolve_source_span,
     zettel_atoms,
 )
-from conversation_corpus_engine.attribution import attributed_spans
+from conversation_corpus_engine.attribution import RULES_VERSION, attributed_spans
 from conversation_corpus_engine.cli import build_parser
 from conversation_corpus_engine.library_store import Library, canonical_json
 from conversation_corpus_engine.persona_extract import (
@@ -101,6 +101,32 @@ def test_strict_profile_requires_matching_owner_evidence_status_and_opt_in(tmp_p
     source.write_text(json.dumps(turns))
     result = extract_persona_lexicon(tmp_path, "rob", source)
     assert {v["term"] for v in result["vocabulary"]} == {"eligible"}
+
+
+def test_strict_profile_excludes_stale_rule_annotations_but_accepts_current_ones(tmp_path):
+    source = tmp_path / "turns.json"
+    entries = [
+        ("staledispatch", ["cce.attribution-rules@12:rule:typed_prefix"]),
+        (
+            "mixedversion",
+            [f"{RULES_VERSION}:rule:typed_prefix", "cce.attribution-rules@12:rule:typed_prefix"],
+        ),
+        ("currentword", [f"{RULES_VERSION}:rule:typed_prefix"]),
+        ("manualword", ["Owner reviewed original writing"]),
+    ]
+    source.write_text(
+        json.dumps(
+            [
+                {
+                    "text": word,
+                    "attribution": annotation(word, [span(0, len(word), evidence=evidence)]),
+                }
+                for word, evidence in entries
+            ]
+        )
+    )
+    result = extract_persona_lexicon(tmp_path, "rob", source)
+    assert {v["term"] for v in result["vocabulary"]} == {"currentword", "manualword"}
 
 
 def test_strict_rejects_stale_annotations_and_legacy_is_explicitly_labelled(tmp_path):
@@ -306,6 +332,24 @@ def test_library_owner_profile_resolves_annotated_exact_revision(canonical, tmp_
     duplicate = copy.deepcopy(entry)
     with pytest.raises(ValueError, match="duplicate"):
         collect_owner_segments(library, [entry, duplicate], "rob")
+
+
+def test_library_owner_profile_excludes_stale_rule_annotations(canonical):
+    library, _, ref = canonical
+    text = "😀 café source"
+    entry = {
+        "source": {k: v for k, v in ref.items() if k not in {"start", "end"}},
+        "attribution": annotation(
+            text,
+            [
+                span(2, 6, evidence=["cce.attribution-rules@12:rule:typed_prefix"]),
+                span(7, 13, evidence=[f"{RULES_VERSION}:rule:typed_prefix"]),
+            ],
+        ),
+    }
+    owner, other = collect_owner_segments(library, [entry], "rob")
+    assert owner == ["source"]
+    assert "".join(other) == "😀 café "
 
 
 def test_exported_zettels_can_be_reexported_without_losing_source_assertions(canonical):
