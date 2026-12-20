@@ -53,7 +53,7 @@ from .attribution import ATTRIBUTION_SCHEMA, text_digest
 if TYPE_CHECKING:
     from .origin_hints import OriginHints
 
-RULES_VERSION = "cce.attribution-rules@12"
+RULES_VERSION = "cce.attribution-rules@13"
 
 OWNER = "owner"
 AGENT = "agent"

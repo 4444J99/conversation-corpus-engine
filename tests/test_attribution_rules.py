@@ -284,6 +284,21 @@ def test_subagent_prompts_and_harness_templates_are_agent() -> None:
     assert view(typed, run(typed, record=spawned)) == [("agent_family", "agent", typed)]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "You were started by a schedule, not by a person. Check the queue.",
+        "You were started by a schedule. Nobody is watching and nobody will answer a question. Check the queue.",
+    ],
+)
+def test_scheduled_dispatch_is_agent_only_in_coding_cli(text: str) -> None:
+    record = RecordInfo(provider="codex", kind="session", session_kind="root")
+    assert view(text, run(text, record=record)) == [("agent_family", "agent", text)]
+    assert view(text, run(text, record=CHAT)) == [("typed_prefix", "owner", text)]
+    typed = "You were started by a schedule yesterday. Check the queue."
+    assert view(typed, run(typed, record=record)) == [("typed_prefix", "owner", typed)]
+
+
 def test_message_metadata_marking_agent_origin_makes_the_turn_agent() -> None:
     text = "Text carrying a provider marker."
     spans = run(text, meta={"agent_authored": True})
