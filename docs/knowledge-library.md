@@ -310,7 +310,8 @@ Source flags, each repeatable and read in the order given (a path declared twice
 
 A Grok session whose native ID Cursor also holds is stored once, under Cursor, and its files
 are counted as `same_conversation_as_cursor` in the receipt. Every copy in both homes must match
-record for record (successful turn outcomes and tool-call ids aside). Anything else is stored
+record for record (successful turn outcomes and tool-call ids aside), and no Cursor copy may be
+larger than a Grok copy, so a build read limit cannot reject the only copy kept. Anything else is stored
 under both, as are subagents and sessions that have them. Declare both homes in the same run, or
 there is nothing to compare with.
 

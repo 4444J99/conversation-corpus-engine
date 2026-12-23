@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 
-from conversation_corpus_engine import library_inventory
 from conversation_corpus_engine.attribution_rules import CLI_PROVIDERS
 from conversation_corpus_engine.cli import build_parser
 from conversation_corpus_engine.corpus_store import register_corpus_store
@@ -195,7 +194,7 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
 
     prompt = text("user", "Synthetic shared prompt")
     ended = {"type": "turn_ended", "status": "success"}
-    both("same", [prompt, tool("a"), ended], [prompt, tool("a", id="call-1")])
+    both("same", [prompt, tool("a"), ended], [prompt, tool("a", id="synthetic-tool-call-" * 4)])
     both("other-input", [prompt, tool("a")], [prompt, tool("b", id="call-1")])
     both("longer", [prompt], [prompt, text("assistant", "Synthetic later reply")])
     both("parent", [prompt], [prompt])
@@ -236,20 +235,18 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
     }
 
 
-def test_a_cursor_copy_too_large_to_read_does_not_replace_the_grok_copy(tmp_path, monkeypatch):
-    monkeypatch.setattr(library_inventory, "DEFAULT_NATIVE_MAX_SOURCE_BYTES", 512)
+def test_a_cursor_copy_larger_than_the_grok_copy_does_not_replace_it(tmp_path):
     cursor, grok = tmp_path / "cursor", tmp_path / "grok"
     prompt = text("user", "Synthetic shared prompt")
     ended = {"type": "turn_ended", "status": "success"}
-    for sid, padding in (("small", 1), ("oversize", 30)):
-        for home, rows in ((cursor, [prompt, *[ended] * padding]), (grok, [prompt])):
-            write_transcript(home / "p" / "agent-transcripts" / sid / f"{sid}.jsonl", *rows)
+    for home, rows in ((cursor, [prompt, *[ended] * 30]), (grok, [prompt])):
+        write_transcript(home / "p" / "agent-transcripts" / "padded" / "padded.jsonl", *rows)
     out = tmp_path / "inventory"
     build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
-    database = out / "session-corpus.db"
+    # A build may declare any read limit; one between the two sizes must still find the text.
     readable = {
         (item.provider, item.source_id)
-        for item in iter_estate(database, max_source_bytes=512)
+        for item in iter_estate(out / "session-corpus.db", max_source_bytes=512)
         if item.messages
     }
-    assert readable == {("cursor", "small"), ("grokcli", "oversize")}
+    assert readable == {("grokcli", "padded")}

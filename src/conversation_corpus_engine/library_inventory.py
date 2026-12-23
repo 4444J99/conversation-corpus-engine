@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from .library_native import DEFAULT_NATIVE_MAX_SOURCE_BYTES, READER
+from .library_native import READER
 
 IMPLEMENTATION = "library-inventory@1.0.0"
 RECEIPT_SCHEMA = "cce.library-inventory-receipt"
@@ -1832,11 +1832,13 @@ def _conversation_digest(run: _Run, path: Path) -> str | None:
     return digest.hexdigest() if messages else None
 
 
-def _oversize(path: Path) -> bool:
+def _no_larger(these: Sequence[Path], those: Sequence[Path]) -> bool:
     try:
-        return path.stat().st_size > DEFAULT_NATIVE_MAX_SOURCE_BYTES
+        return max((p.stat().st_size for p in these), default=0) <= min(
+            p.stat().st_size for p in those
+        )
     except OSError:
-        return True
+        return False
 
 
 def _held_by_cursor(
@@ -1844,8 +1846,9 @@ def _held_by_cursor(
 ) -> set[str]:
     """Grok session IDs that Cursor already holds, judged on every copy in both homes.
 
-    Only a root session without subagents qualifies, so no parent link is ever lost. A Cursor
-    copy over the reader's default size limit keeps the Grok copy too: the build could not read it.
+    Only a root session without subagents qualifies, so no parent link is ever lost. No Cursor
+    copy may be larger than a Grok copy: the build's per-source read limit is unknown here, and
+    this way any limit that rejects the Cursor copy rejects the Grok copy as well.
     """
     copies: dict[str, list[Path]] = defaultdict(list)
     for path in kept:
@@ -1869,10 +1872,8 @@ def _held_by_cursor(
                 (sid,),
             )
         ]
-        if any(_oversize(path) for path in cursor_paths):
-            continue
         said = {_conversation_digest(run, path) for path in paths + cursor_paths}
-        if len(said) == 1 and None not in said:
+        if len(said) == 1 and None not in said and _no_larger(cursor_paths, paths):
             held.add(sid)
     return held
 
