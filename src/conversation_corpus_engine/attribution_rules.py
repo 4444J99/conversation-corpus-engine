@@ -68,9 +68,10 @@ AGENT_ROLES = frozenset(
     {"assistant", "model", "tool", "system", "function", "developer", "ai", "bot"}
 )
 MACHINE_CHANNELS = frozenset({"reply", "thinking", "tool", "system", "memory"})
-# The coding CLIs whose user turns the archive reclassifies by provenance, plus Cursor.
+# The coding CLIs whose user turns the archive reclassifies by provenance, plus Cursor and the
+# Grok agent-host CLI, which have no archive family.
 CLI_PROVIDERS = frozenset(
-    {family.library_provider for family in FAMILIES if family.cli} | {"cursor"}
+    {family.library_provider for family in FAMILIES if family.cli} | {"cursor", "grokcli"}
 )
 # Instruction and skill files agents write or maintain, and the folders that hold them.
 AGENT_FILE_NAMES = frozenset(

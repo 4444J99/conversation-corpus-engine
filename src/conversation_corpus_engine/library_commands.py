@@ -919,6 +919,7 @@ def add_library_parser(subparsers: Any) -> Any:
         ("--opencode-database", "OpenCode SQLite database"),
         ("--cursor-projects", "Cursor projects directory containing agent transcripts"),
         ("--cursor-archive-dir", "Cursor directory of reversibly archived transcripts"),
+        ("--grok-projects", "Grok agent-host projects directory containing agent transcripts"),
     ):
         inventory.add_argument(
             flag,
@@ -1414,6 +1415,7 @@ def _inventory_command(args: argparse.Namespace) -> int:
             opencode_databases=args.opencode_database,
             cursor_projects=args.cursor_projects,
             cursor_archive_dirs=args.cursor_archive_dir,
+            grok_projects=args.grok_projects,
         ),
         args.out,
         max_seconds=args.max_seconds,

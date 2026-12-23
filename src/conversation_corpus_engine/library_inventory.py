@@ -58,7 +58,7 @@ RECEIPT_SCHEMA = "cce.library-inventory-receipt"
 RECEIPT_SCHEMA_VERSION = 1
 DATABASE_NAME = "session-corpus.db"
 RECEIPT_NAME = "inventory-receipt.json"
-FAMILIES = ("claude", "codex", "gemini", "antigravity", "copilot", "opencode", "cursor")
+FAMILIES = ("claude", "codex", "gemini", "antigravity", "copilot", "opencode", "cursor", "grok")
 DEFAULT_MAX_SECONDS = 7200.0
 CODEX_STATE_DATABASE = "state_5.sqlite"
 CODEX_HEAD_LINES = 64
@@ -93,6 +93,7 @@ class InventorySources:
     opencode_databases: Sequence[Path] = ()
     cursor_projects: Sequence[Path] = ()
     cursor_archive_dirs: Sequence[Path] = ()
+    grok_projects: Sequence[Path] = ()
 
     def declared(self) -> dict[str, list[str]]:
         names = (
@@ -106,6 +107,7 @@ class InventorySources:
             "opencode_databases",
             "cursor_projects",
             "cursor_archive_dirs",
+            "grok_projects",
         )
         return {name: [str(Path(p).absolute()) for p in getattr(self, name)] for name in names}
 
@@ -1746,8 +1748,15 @@ def _cursor_layout(root: Path, path: Path, *, archived: bool) -> tuple[str, str,
     return None
 
 
-def _cursor(run: _Run, projects: Sequence[Path], archives: Sequence[Path]) -> None:
-    family = "cursor"
+def _cursor(
+    run: _Run,
+    projects: Sequence[Path],
+    archives: Sequence[Path],
+    *,
+    family: str = "cursor",
+    label: str = "Cursor",
+) -> None:
+    """Inventory Cursor-layout transcripts; Grok agent-host writes the same layout and records."""
     candidates = {}
     for declarations, archived in ((projects, False), (archives, True)):
         for root in _roots(run, family, declarations):
@@ -1770,7 +1779,7 @@ def _cursor(run: _Run, projects: Sequence[Path], archives: Sequence[Path]) -> No
                 path,
                 kind=kind,
                 parent=parent,
-                title=f"Cursor session {sid}",
+                title=f"{label} session {sid}",
             )
             _observe(run.conn, family, path, "transcript", sid)
 
@@ -1830,6 +1839,7 @@ def build_inventory(
             _copilot(run, sources.copilot_state_dirs, sources.copilot_databases)
             _opencode(run, sources.opencode_databases)
             _cursor(run, sources.cursor_projects, sources.cursor_archive_dirs)
+            _cursor(run, sources.grok_projects, (), family="grok", label="Grok")
         except _Deadline:
             complete = False
         conn.execute("COMMIT")

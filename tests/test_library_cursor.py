@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from conversation_corpus_engine.attribution_rules import CLI_PROVIDERS
 from conversation_corpus_engine.cli import build_parser
 from conversation_corpus_engine.corpus_store import register_corpus_store
 from conversation_corpus_engine.library_build import build_library, publish_library, refresh_library
@@ -133,3 +134,48 @@ def test_cursor_reports_lost_rows_and_does_not_follow_outside_paths(tmp_path):
         "invalid_json",
         "cursor_message_body_missing",
     }
+
+
+def test_grok_agent_host_transcripts_import_by_native_id_in_order(tmp_path, capsys):
+    projects = tmp_path / "projects"
+    transcripts = projects / "sample" / "agent-transcripts"
+    call = {"type": "tool_use", "name": "Read", "input": {"path": "synthetic"}}
+    write_transcript(
+        transcripts / "talk" / "talk.jsonl",
+        text("user", "Synthetic first prompt"),
+        {"role": "assistant", "message": {"content": [{"type": "text", "text": "Reading"}, call]}},
+        text("user", "Synthetic second prompt"),
+        text("assistant", "Synthetic answer"),
+    )
+    write_transcript(transcripts / "empty" / "empty.jsonl")
+    write_transcript(
+        transcripts / "broken" / "broken.jsonl",
+        text("user", "Synthetic kept prompt"),
+        {"role": "assistant", "message": {"content": []}},
+    )
+    out = tmp_path / "inventory"
+    args = build_parser().parse_args(
+        ["library", "inventory", "--grok-projects", str(projects), "--out", str(out)]
+    )
+    capsys.readouterr()
+    assert handle_library(args) == 0
+    families = json.loads(capsys.readouterr().out)["families"]
+    assert families["grok"]["sessions_by_kind"] == {"root": 3}
+    assert families["cursor"]["sessions"] == 0
+    bodies = {item.source_id: item for item in iter_estate(out / "session-corpus.db")}
+    assert {item.provider for item in bodies.values()} == {"grokcli"}
+    assert [(m.role, m.channel) for m in bodies["talk"].messages] == [
+        ("user", "typed"),
+        ("assistant", "reply"),
+        ("tool", "tool"),
+        ("user", "typed"),
+        ("assistant", "reply"),
+    ]
+    assert bodies["talk"].extra["body_status"] == "full"
+    assert bodies["talk"].provenance["reader"] == "library-native@1.1.8"
+    assert bodies["empty"].extra["body_status"] == "metadata_only"
+    assert bodies["broken"].extra["body_status"] == "partial"
+    assert {value.split(":", 1)[0] for value in bodies["broken"].extra["findings"]} == {
+        "grok_message_body_missing"
+    }
+    assert "grokcli" in CLI_PROVIDERS

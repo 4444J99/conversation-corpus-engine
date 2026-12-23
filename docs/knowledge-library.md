@@ -305,7 +305,11 @@ Source flags, each repeatable and read in the order given (a path declared twice
 | `--opencode-database FILE` | OpenCode database |
 | `--cursor-projects DIR` | Cursor projects directory. Each project's `agent-transcripts/<id>/<id>.jsonl` and `subagents/*.jsonl` are read in place |
 | `--cursor-archive-dir DIR` | Cursor archive directory containing `<id>/0-<id>/<id>.jsonl` session directories or individually archived `<id>/0-<id>.jsonl` children |
+| `--grok-projects DIR` | Grok agent-host `projects` directory. Transcripts use the Cursor layout and records, are inventoried as family `grok`, and are stored as provider `grokcli` (`grok` is the web export) |
 | `--max-seconds N` | Wall-clock budget (default 7200) |
+
+Grok `prompt_history.jsonl` is not read, so a session whose transcript is empty stays
+`metadata_only`. Do not declare these sources to a live library until its exclusion policy covers them.
 
 Cursor child transcripts are separate sessions. A child in its parent's `subagents` directory
 retains that parent link. A separately archived child supplies a parent link only if a declared
