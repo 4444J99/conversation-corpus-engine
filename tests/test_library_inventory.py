@@ -2027,3 +2027,141 @@ def test_antigravity_symlink_preserves_session_identity_and_checks_chunks_and_ga
         "transcript_missing_steps",
         "transcript_chunk_mismatch",
     }
+
+
+def _ag_steps(*texts: str, start: int = 0) -> list[dict[str, Any]]:
+    return [
+        {"step_index": start + i, "type": "PLANNER_RESPONSE", "content": text}
+        for i, text in enumerate(texts)
+    ]
+
+
+def _ag_item(tmp_path: Path, source: Path) -> Any:
+    run_inventory(tmp_path, antigravity_sources=[source])
+    (item,) = iter_estate(tmp_path / "out" / "session-corpus.db")
+    return item
+
+
+def _ag_findings(item: Any) -> set[str]:
+    return {finding.split(":", 1)[0] for finding in item.extra["findings"]}
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+def test_antigravity_compressed_transcript_and_chunks_are_read(tmp_path):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    transcript = zst(logs / "transcript_full.jsonl.zst", _ag_steps("first", "second"))
+    zst(logs / "chunks" / "transcript_full" / "00000000.jsonl.zst", _ag_steps("first"))
+    jsonl(logs / "chunks" / "transcript_full" / "00000001.jsonl", _ag_steps("second", start=1))
+
+    item = _ag_item(tmp_path, root)
+
+    assert item.source_id == "session-1"
+    assert (str(transcript), "transcript", "session-1") in observed(tmp_path, "antigravity")
+    assert [m.text for m in item.messages] == ["first", "second"]
+    assert item.extra["findings"] == []
+    assert item.extra["body_status"] == "full"
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+def test_antigravity_plain_transcript_is_preferred_over_its_compressed_copy(tmp_path):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    zst(logs / "transcript_full.jsonl.zst", _ag_steps("first"))
+    plain = jsonl(logs / "transcript_full.jsonl", _ag_steps("first"))
+
+    item = _ag_item(tmp_path, root)
+
+    assert [o[0] for o in observed(tmp_path, "antigravity")] == [str(plain)]
+    assert [m.text for m in item.messages] == ["first"]
+    assert item.extra["findings"] == []
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+@pytest.mark.parametrize("copy", ["whole", "partial"])
+def test_antigravity_chunk_beside_its_compressed_copy_is_read_once(tmp_path, copy):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    chunks = logs / "chunks" / "transcript_full"
+    jsonl(logs / "transcript_full.jsonl", _ag_steps("first", "second"))
+    compressed = zst(chunks / "00000000.jsonl.zst", _ag_steps("first"))
+    if copy == "partial":  # the compressor had not finished writing it
+        compressed.write_bytes(compressed.read_bytes()[:9])
+    jsonl(chunks / "00000000.jsonl", _ag_steps("first"))  # last: the helper removes the plain file
+    zst(chunks / "00000001.jsonl.zst", _ag_steps("second", start=1))
+
+    item = _ag_item(tmp_path, root)
+
+    assert item.extra["findings"] == []
+    assert item.extra["body_status"] == "full"
+    assert [m.text for m in item.messages] == ["first", "second"]
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+@pytest.mark.parametrize(
+    "damage,finding",
+    [("gap", "transcript_chunk_sequence"), ("corrupt", "transcript_chunk_unreadable")],
+)
+def test_antigravity_damaged_compressed_chunks_stay_partial(tmp_path, damage, finding):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    zst(logs / "transcript_full.jsonl.zst", _ag_steps("first", "second"))
+    zst(logs / "chunks" / "transcript_full" / "00000000.jsonl.zst", _ag_steps("first"))
+    if damage == "gap":
+        zst(
+            logs / "chunks" / "transcript_full" / "00000002.jsonl.zst",
+            _ag_steps("second", start=1),
+        )
+    else:
+        (logs / "chunks" / "transcript_full" / "00000001.jsonl.zst").write_bytes(b"not zstd")
+
+    item = _ag_item(tmp_path, root)
+
+    assert finding in _ag_findings(item)
+    assert item.extra["body_status"] == "partial"
+    assert [m.text for m in item.messages] == ["first", "second"]
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+@pytest.mark.parametrize("via_census", [False, True])
+def test_antigravity_compressed_transcript_through_census_or_symlink(tmp_path, via_census):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    target = zst(logs / "saved-copy.jsonl.zst", _ag_steps("first"))
+    transcript = logs / "transcript_full.jsonl.zst"
+    transcript.symlink_to(target.name)
+    source = root
+    if via_census:
+        source = root / "census.json"
+        relative = str(transcript.relative_to(root))
+        source.write_text(
+            json.dumps(
+                {
+                    "root_path": str(root),
+                    "sessions": {"session-1": {"relative_path": relative}},
+                }
+            )
+        )
+
+    item = _ag_item(tmp_path, source)
+
+    assert [m.text for m in item.messages] == ["first"]
+    assert item.extra["findings"] == []
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+@pytest.mark.parametrize("unusable", ["directory", "escaping_symlink"])
+def test_antigravity_unusable_plain_transcript_does_not_hide_compressed_copy(tmp_path, unusable):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    compressed = zst(logs / "transcript_full.jsonl.zst", _ag_steps("first"))
+    plain = logs / "transcript_full.jsonl"
+    if unusable == "directory":
+        plain.mkdir()
+    else:
+        plain.symlink_to(jsonl(tmp_path / "outside.jsonl", _ag_steps("outside")))
+
+    item = _ag_item(tmp_path, root)
+
+    assert (str(compressed), "transcript", "session-1") in observed(tmp_path, "antigravity")
+    assert [m.text for m in item.messages] == ["first"]

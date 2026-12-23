@@ -35,9 +35,11 @@ OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
 GROK_TRANSCRIPT_READER = "library-native@1.1.8"
 ANTIGRAVITY_LEGACY_READERS = frozenset(
-    {"library-native@1.1.2", "library-native@1.1.5", "library-native@1.1.6"}
+    {"library-native@1.1.2", "library-native@1.1.5", "library-native@1.1.6", "library-native@1.1.7"}
 )
-ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.7"
+ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.9"
+# Antigravity compresses finished transcripts and chunks in place.
+ANTIGRAVITY_TRANSCRIPT_NAMES = ("transcript_full.jsonl", "transcript_full.jsonl.zst")
 _AntigravityBlock = tuple[str, str, str]
 PROVIDERS = {
     "codex": "codex",
@@ -224,36 +226,39 @@ def read_native_source_bytes(path: Path, limit: int) -> tuple[bytes, str]:
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise ValueError("source_changed_during_read")
         raw = handle.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError("source_too_large")
-    digest = hashlib.sha256(raw).hexdigest()
-    if path.suffix == ".gz":
-        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
-            raw = stream.read(limit + 1)
-    elif path.suffix == ".zst":
-        executable = shutil.which("zstd")
-        if not executable:
-            raise ValueError("zstd_unavailable")
-        with subprocess.Popen(
-            [executable, "-q", "-d", "-c", "--", str(path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        ) as process:
-            timer = threading.Timer(SOURCE_TIMEOUT, process.kill)
-            timer.start()
-            try:
-                assert process.stdout is not None
-                raw = process.stdout.read(limit + 1)
-                if len(raw) > limit:
-                    process.kill()
-                code = process.wait(timeout=2)
-                if code and len(raw) <= limit:
-                    raise ValueError("zstd_decode_failed_or_timeout")
-            finally:
-                timer.cancel()
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=2)
+        if len(raw) > limit:
+            raise ValueError("source_too_large")
+        digest = hashlib.sha256(raw).hexdigest()
+        if path.suffix == ".gz":
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
+                raw = stream.read(limit + 1)
+        elif path.suffix == ".zst":
+            executable = shutil.which("zstd")
+            if not executable:
+                raise ValueError("zstd_unavailable")
+            # Decode the file that was checked and hashed, never a path opened again.
+            os.lseek(handle.fileno(), 0, os.SEEK_SET)
+            with subprocess.Popen(
+                [executable, "-q", "-d", "-c"],
+                stdin=handle,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                timer = threading.Timer(SOURCE_TIMEOUT, process.kill)
+                timer.start()
+                try:
+                    assert process.stdout is not None
+                    raw = process.stdout.read(limit + 1)
+                    if len(raw) > limit:
+                        process.kill()
+                    code = process.wait(timeout=2)
+                    if code and len(raw) <= limit:
+                        raise ValueError("zstd_decode_failed_or_timeout")
+                finally:
+                    timer.cancel()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=2)
     if len(raw) > limit:
         raise ValueError("source_too_large")
     after = path.stat()
@@ -880,7 +885,7 @@ def _census_path(
         raise ValueError("census_path_unresolvable") from exc
     if not resolved.is_relative_to(root.resolve()):
         raise ValueError("census_path_escape")
-    if preserve_transcript and candidate.name == "transcript_full.jsonl":
+    if preserve_transcript and candidate.name in ANTIGRAVITY_TRANSCRIPT_NAMES:
         if not candidate.parent.resolve().is_relative_to(root.resolve()):
             raise ValueError("census_path_escape")
         return candidate.absolute()
@@ -1137,6 +1142,9 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
                     and candidate.with_suffix(candidate.suffix + ".zst").is_file()
                 ):
                     candidate = candidate.with_suffix(candidate.suffix + ".zst")
+                    if not candidate.resolve().is_relative_to(path.parent.resolve()):
+                        body.finding("native_path_escape", path)
+                        continue
                 _read_source(candidate, family, body, f"threads/{body.native_id}/rollout_path")
         elif family == "copilot" and "turns" in tables:
             for row in rows(
@@ -1391,8 +1399,16 @@ def _antigravity_chunks(path: Path, raw: bytes, body: _Body, observation: dict[s
         chunks = sorted(
             child
             for child in chunk_dir.iterdir()
-            if child.suffix == ".jsonl" and not child.name.startswith("._")
+            if child.name.removesuffix(".zst").endswith(".jsonl")
+            and not child.name.startswith("._")
         )
+        # A chunk caught while it was being compressed has both forms: the plain one wins.
+        plain = {chunk.name for chunk in chunks if chunk.suffix == ".jsonl" and chunk.is_file()}
+        chunks = [
+            chunk
+            for chunk in chunks
+            if chunk.name.removesuffix(".zst") not in plain or chunk.name in plain
+        ]
     except FileNotFoundError:
         if chunk_dir.is_symlink():
             body.finding("transcript_chunk_directory_unreadable", path)
@@ -1414,8 +1430,9 @@ def _antigravity_chunks(path: Path, raw: bytes, body: _Body, observation: dict[s
     if any(not chunk.is_file() for chunk in chunks):
         body.finding("transcript_chunk_not_regular_file", path)
         return raw
-    if any(not chunk.stem.isascii() or not chunk.stem.isdecimal() for chunk in chunks) or [
-        int(chunk.stem) for chunk in chunks
+    numbers = [chunk.name.removesuffix(".zst").removesuffix(".jsonl") for chunk in chunks]
+    if any(not number.isascii() or not number.isdecimal() for number in numbers) or [
+        int(number) for number in numbers
     ] != list(range(len(chunks))):
         body.finding("transcript_chunk_sequence", path)
     try:
@@ -1510,12 +1527,12 @@ def _read_source(
         transcript = None
         before_findings = len(body.findings)
         if family == "antigravity" and (
-            path.name == "transcript_full.jsonl" or object_key == "transcript"
+            path.name in ANTIGRAVITY_TRANSCRIPT_NAMES or object_key == "transcript"
         ):
             body.antigravity_transcript_seen = True
             transcript = {}
             if (
-                path.name != "transcript_full.jsonl"
+                path.name not in ANTIGRAVITY_TRANSCRIPT_NAMES
                 or path.parent.name != "logs"
                 or path.parent.parent.name != ".system_generated"
                 or path.parent.parent.parent.name != body.native_id
@@ -1649,7 +1666,7 @@ def iter_estate(
                     key=lambda item: (
                         item[1] != "transcript"
                         and "sessions/" not in item[1]
-                        and Path(item[0]).name != "transcript_full.jsonl"
+                        and Path(item[0]).name not in ANTIGRAVITY_TRANSCRIPT_NAMES
                     )
                 )
             for source, key in declared:
