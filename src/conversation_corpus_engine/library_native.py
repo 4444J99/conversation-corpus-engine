@@ -35,9 +35,11 @@ OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
 GROK_TRANSCRIPT_READER = "library-native@1.1.8"
 ANTIGRAVITY_LEGACY_READERS = frozenset(
-    {"library-native@1.1.2", "library-native@1.1.5", "library-native@1.1.6"}
+    {"library-native@1.1.2", "library-native@1.1.5", "library-native@1.1.6", "library-native@1.1.7"}
 )
-ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.7"
+ANTIGRAVITY_TRANSCRIPT_READER = "library-native@1.1.9"
+# Antigravity compresses finished transcripts and chunks in place.
+ANTIGRAVITY_TRANSCRIPT_NAMES = ("transcript_full.jsonl", "transcript_full.jsonl.zst")
 _AntigravityBlock = tuple[str, str, str]
 PROVIDERS = {
     "codex": "codex",
@@ -235,7 +237,8 @@ def read_native_source_bytes(path: Path, limit: int) -> tuple[bytes, str]:
         if not executable:
             raise ValueError("zstd_unavailable")
         with subprocess.Popen(
-            [executable, "-q", "-d", "-c", "--", str(path)],
+            # zstd ignores a symlinked input; containment is checked by the callers.
+            [executable, "-q", "-d", "-c", "--", str(path.resolve())],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         ) as process:
@@ -880,7 +883,7 @@ def _census_path(
         raise ValueError("census_path_unresolvable") from exc
     if not resolved.is_relative_to(root.resolve()):
         raise ValueError("census_path_escape")
-    if preserve_transcript and candidate.name == "transcript_full.jsonl":
+    if preserve_transcript and candidate.name in ANTIGRAVITY_TRANSCRIPT_NAMES:
         if not candidate.parent.resolve().is_relative_to(root.resolve()):
             raise ValueError("census_path_escape")
         return candidate.absolute()
@@ -1391,7 +1394,8 @@ def _antigravity_chunks(path: Path, raw: bytes, body: _Body, observation: dict[s
         chunks = sorted(
             child
             for child in chunk_dir.iterdir()
-            if child.suffix == ".jsonl" and not child.name.startswith("._")
+            if child.name.removesuffix(".zst").endswith(".jsonl")
+            and not child.name.startswith("._")
         )
     except FileNotFoundError:
         if chunk_dir.is_symlink():
@@ -1414,8 +1418,9 @@ def _antigravity_chunks(path: Path, raw: bytes, body: _Body, observation: dict[s
     if any(not chunk.is_file() for chunk in chunks):
         body.finding("transcript_chunk_not_regular_file", path)
         return raw
-    if any(not chunk.stem.isascii() or not chunk.stem.isdecimal() for chunk in chunks) or [
-        int(chunk.stem) for chunk in chunks
+    numbers = [chunk.name.removesuffix(".zst").removesuffix(".jsonl") for chunk in chunks]
+    if any(not number.isascii() or not number.isdecimal() for number in numbers) or [
+        int(number) for number in numbers
     ] != list(range(len(chunks))):
         body.finding("transcript_chunk_sequence", path)
     try:
@@ -1510,12 +1515,12 @@ def _read_source(
         transcript = None
         before_findings = len(body.findings)
         if family == "antigravity" and (
-            path.name == "transcript_full.jsonl" or object_key == "transcript"
+            path.name in ANTIGRAVITY_TRANSCRIPT_NAMES or object_key == "transcript"
         ):
             body.antigravity_transcript_seen = True
             transcript = {}
             if (
-                path.name != "transcript_full.jsonl"
+                path.name not in ANTIGRAVITY_TRANSCRIPT_NAMES
                 or path.parent.name != "logs"
                 or path.parent.parent.name != ".system_generated"
                 or path.parent.parent.parent.name != body.native_id
@@ -1649,7 +1654,7 @@ def iter_estate(
                     key=lambda item: (
                         item[1] != "transcript"
                         and "sessions/" not in item[1]
-                        and Path(item[0]).name != "transcript_full.jsonl"
+                        and Path(item[0]).name not in ANTIGRAVITY_TRANSCRIPT_NAMES
                     )
                 )
             for source, key in declared:

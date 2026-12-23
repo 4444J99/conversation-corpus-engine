@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from .library_native import READER
+from .library_native import ANTIGRAVITY_TRANSCRIPT_NAMES, READER
 
 IMPLEMENTATION = "library-inventory@1.0.0"
 RECEIPT_SCHEMA = "cce.library-inventory-receipt"
@@ -1256,9 +1256,12 @@ def _antigravity(run: _Run, sources: Sequence[Path]) -> None:
             if not databases:
                 _unresolved(run.conn, family, path, "source", "no_native_databases")
             units.extend(("database", database) for database in databases)
-            for candidate in sorted(
-                (path / "brain").glob("*/.system_generated/logs/transcript_full.jsonl")
-            ):
+            # One transcript per session: the plain file wins over its compressed copy.
+            transcripts: dict[Path, Path] = {}
+            for name in ANTIGRAVITY_TRANSCRIPT_NAMES:
+                for found in (path / "brain").glob(f"*/.system_generated/logs/{name}"):
+                    transcripts.setdefault(found.parent, found)
+            for candidate in sorted(transcripts.values()):
                 resolved = _contained(run, family, path, candidate)
                 if resolved is not None and resolved.is_file():
                     # The logical path binds the session and locates its chunk directory.
