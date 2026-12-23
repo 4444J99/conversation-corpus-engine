@@ -1402,6 +1402,13 @@ def _antigravity_chunks(path: Path, raw: bytes, body: _Body, observation: dict[s
             if child.name.removesuffix(".zst").endswith(".jsonl")
             and not child.name.startswith("._")
         )
+        # A chunk caught while it was being compressed has both forms: the plain one wins.
+        plain = {chunk.name for chunk in chunks if chunk.suffix == ".jsonl" and chunk.is_file()}
+        chunks = [
+            chunk
+            for chunk in chunks
+            if chunk.name.removesuffix(".zst") not in plain or chunk.name in plain
+        ]
     except FileNotFoundError:
         if chunk_dir.is_symlink():
             body.finding("transcript_chunk_directory_unreadable", path)

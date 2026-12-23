@@ -2078,6 +2078,26 @@ def test_antigravity_plain_transcript_is_preferred_over_its_compressed_copy(tmp_
 
 
 @pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+@pytest.mark.parametrize("copy", ["whole", "partial"])
+def test_antigravity_chunk_beside_its_compressed_copy_is_read_once(tmp_path, copy):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    chunks = logs / "chunks" / "transcript_full"
+    jsonl(logs / "transcript_full.jsonl", _ag_steps("first", "second"))
+    jsonl(chunks / "00000000.jsonl", _ag_steps("first"))
+    compressed = zst(chunks / "00000000.jsonl.zst", _ag_steps("first"))
+    if copy == "partial":  # the compressor had not finished writing it
+        compressed.write_bytes(compressed.read_bytes()[:9])
+    zst(chunks / "00000001.jsonl.zst", _ag_steps("second", start=1))
+
+    item = _ag_item(tmp_path, root)
+
+    assert item.extra["findings"] == []
+    assert item.extra["body_status"] == "full"
+    assert [m.text for m in item.messages] == ["first", "second"]
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
 @pytest.mark.parametrize(
     "damage,finding",
     [("gap", "transcript_chunk_sequence"), ("corrupt", "transcript_chunk_unreadable")],
