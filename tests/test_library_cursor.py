@@ -205,6 +205,13 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
         both(sid, [prompt], [prompt])
         with (broken / "p" / "agent-transcripts" / sid / f"{sid}.jsonl").open("a") as stream:
             stream.write('{"role": "assis')
+    failed = {"type": "turn_ended", "status": "error", "error": "Synthetic failure"}
+    both("grok-error", [prompt], [prompt, failed])
+    both("bad-bytes", [prompt], [prompt])
+    with (cursor / "p" / "agent-transcripts" / "bad-bytes" / "bad-bytes.jsonl").open("ab") as raw:
+        raw.write(b'{"note": "\\xff"}\n'.replace(b"\\xff", b"\xff"))
+    both("stale-copy", [prompt, tool("a")], [prompt, tool("a")])
+    write_transcript(grok / "q" / "agent-transcripts" / "stale-copy" / "stale-copy.jsonl", prompt)
     out = tmp_path / "inventory"
     receipt = build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
     held = {(item.provider, item.source_id) for item in iter_estate(out / "session-corpus.db")}
@@ -216,6 +223,9 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
         "child",
         "broken-cursor",
         "broken-grok",
+        "grok-error",
+        "bad-bytes",
+        "stale-copy",
     }
     assert receipt["families"]["grok"]["artifacts_by_classification"] == {
         "same_conversation_as_cursor": 1

@@ -1772,15 +1772,15 @@ def _cursor(
                     _unresolved(run.conn, family, path, "transcript", "source_not_regular_file")
                     continue
                 candidates[path] = identity
-    parents = {parent for _, _, parent in candidates.values() if parent}
-    for path in _fold(run, family, list(candidates), scope=candidates.__getitem__):
+    kept = _fold(run, family, list(candidates), scope=candidates.__getitem__)
+    held = _held_by_cursor(run, candidates, kept) if family == "grok" else set()
+    for path in kept:
         run.check()
         sid, kind, parent = candidates[path]
+        if sid in held:
+            _artifact(run.conn, family, path, "transcript", "same_conversation_as_cursor")
+            continue
         with _source(run, family, path, "transcript"):
-            # A session with Grok children keeps its row, so their parent link still resolves.
-            if family == "grok" and sid not in parents and _held_by_cursor(run, sid, path):
-                _artifact(run.conn, family, path, "transcript", "same_conversation_as_cursor")
-                continue
             _upsert(
                 run.conn,
                 family,
@@ -1794,56 +1794,75 @@ def _cursor(
 
 
 def _conversation_digest(run: _Run, path: Path) -> str | None:
-    """Hash every record of a Cursor-layout transcript, or None when it holds no message.
+    """Hash every record of a Cursor-layout transcript, or None when that proves nothing.
 
-    Turn outcomes and tool-call ids are bookkeeping that one host writes and the other omits.
-    Any other difference, in any field or record, keeps the copies apart.
+    A successful turn outcome and tool-call ids are bookkeeping that one host writes and the
+    other omits. Any other difference, in any field or record, keeps the copies apart, and so
+    does a file that cannot be read, decoded or parsed, or that holds no message.
     """
     digest = hashlib.sha256()
     messages = 0
-    with _text_stream(run, path) as stream:
-        for number, line in enumerate(stream, 1):
-            if number % 1000 == 0:
-                run.check()
-            if not line.strip():
-                continue
-            record = json.loads(line)
-            if not isinstance(record, dict):
-                return None
-            if record.get("type") == "turn_ended":
-                continue
-            message = record.get("message")
-            if not isinstance(message, dict) or not isinstance(message.get("content"), list):
-                return None
-            content = [
-                {key: value for key, value in block.items() if key != "id"}
-                if isinstance(block, dict) and block.get("type") == "tool_use"
-                else block
-                for block in message["content"]
-            ]
-            said = {**record, "message": {**message, "content": content}}
-            digest.update(json.dumps(said, sort_keys=True).encode() + b"\n")
-            messages += 1
+    try:
+        with path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                if number % 1000 == 0:
+                    run.check()
+                if not line.strip():
+                    continue
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    return None
+                if record == {"type": "turn_ended", "status": "success"}:
+                    continue
+                message = record.get("message")
+                if isinstance(message, dict) and isinstance(message.get("content"), list):
+                    content = [
+                        {key: value for key, value in block.items() if key != "id"}
+                        if isinstance(block, dict) and block.get("type") == "tool_use"
+                        else block
+                        for block in message["content"]
+                    ]
+                    record = {**record, "message": {**message, "content": content}}
+                    messages += bool(content)
+                digest.update(json.dumps(record, sort_keys=True).encode() + b"\n")
+    except (OSError, ValueError, RecursionError):
+        return None
     return digest.hexdigest() if messages else None
 
 
-def _held_by_cursor(run: _Run, sid: str, path: Path) -> bool:
-    """True only on proof; a copy that cannot be read or parsed proves nothing."""
-    copies = run.conn.execute(
-        "SELECT source_path FROM source_observations WHERE agent_family='cursor' AND native_id=?",
-        (sid,),
-    ).fetchall()
+def _held_by_cursor(
+    run: _Run, candidates: dict[Path, tuple[str, str, str | None]], kept: Sequence[Path]
+) -> set[str]:
+    """Grok session IDs that Cursor already holds, judged on every copy in both homes.
 
-    def digest(copy: Path) -> str | None:
-        try:
-            return _conversation_digest(run, copy)
-        except (_Problem, OSError, ValueError, RecursionError):
-            return None
-
-    if not copies:
-        return False
-    said = digest(path)
-    return said is not None and any(digest(Path(copy)) == said for (copy,) in copies)
+    Only a root session without subagents qualifies, so no parent link is ever lost.
+    """
+    copies: dict[str, list[Path]] = defaultdict(list)
+    for path in kept:
+        copies[candidates[path][0]].append(path)
+    linked = {parent for _, _, parent in candidates.values() if parent}
+    linked |= {sid for sid, kind, _ in candidates.values() if kind != "root"}
+    held = set()
+    for sid, paths in copies.items():
+        run.check()
+        row = run.conn.execute(
+            "SELECT session_kind FROM sessions WHERE agent_family='cursor' AND session_id=?",
+            (sid,),
+        ).fetchone()
+        if sid in linked or not row or row[0] != "root":
+            continue
+        paths += [
+            Path(source)
+            for (source,) in run.conn.execute(
+                "SELECT source_path FROM source_observations "
+                "WHERE agent_family='cursor' AND native_id=?",
+                (sid,),
+            )
+        ]
+        said = {_conversation_digest(run, path) for path in paths}
+        if len(said) == 1 and None not in said:
+            held.add(sid)
+    return held
 
 
 def _now() -> str:
