@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from conversation_corpus_engine import library_inventory
 from conversation_corpus_engine.attribution_rules import CLI_PROVIDERS
 from conversation_corpus_engine.cli import build_parser
 from conversation_corpus_engine.corpus_store import register_corpus_store
@@ -179,3 +180,104 @@ def test_grok_agent_host_transcripts_import_by_native_id_in_order(tmp_path, caps
         "grok_message_body_missing"
     }
     assert "grokcli" in CLI_PROVIDERS
+
+
+def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_same(tmp_path):
+    cursor, grok = tmp_path / "cursor", tmp_path / "grok"
+
+    def tool(value: str, **extra: str) -> dict:
+        block = {"type": "tool_use", "name": "Read", "input": {"path": value}, **extra}
+        return {"role": "assistant", "message": {"content": [block]}}
+
+    def both(sid: str, cursor_rows: list, grok_rows: list) -> None:
+        for home, rows in ((cursor, cursor_rows), (grok, grok_rows)):
+            write_transcript(home / "p" / "agent-transcripts" / sid / f"{sid}.jsonl", *rows)
+
+    prompt = text("user", "Synthetic shared prompt")
+    ended = {"type": "turn_ended", "status": "success"}
+    both("same", [prompt, tool("a"), ended], [prompt, tool("a", id="synthetic-tool-call-" * 4)])
+    both("other-input", [prompt, tool("a")], [prompt, tool("b", id="call-1")])
+    both("longer", [prompt], [prompt, text("assistant", "Synthetic later reply")])
+    both("parent", [prompt], [prompt])
+    write_transcript(
+        grok / "p" / "agent-transcripts" / "parent" / "subagents" / "child.jsonl", prompt
+    )
+    for sid, broken in (("broken-cursor", cursor), ("broken-grok", grok)):
+        both(sid, [prompt], [prompt])
+        with (broken / "p" / "agent-transcripts" / sid / f"{sid}.jsonl").open("a") as stream:
+            stream.write('{"role": "assis')
+    failed = {"type": "turn_ended", "status": "error", "error": "Synthetic failure"}
+    both("grok-error", [prompt], [prompt, failed])
+    both("bad-bytes", [prompt], [prompt])
+    with (cursor / "p" / "agent-transcripts" / "bad-bytes" / "bad-bytes.jsonl").open("ab") as raw:
+        raw.write(b'{"note": "\\xff"}\n'.replace(b"\\xff", b"\xff"))
+    blank = {"role": "assistant", "message": {"content": []}}
+    both("empty-body", [prompt, blank], [prompt, blank])
+    for sid, content in (("null-content", None), ("null-block", [None])):
+        odd = {"role": "assistant", "message": {"content": content}}
+        both(sid, [prompt, odd], [prompt, odd])
+    both("cursor-parent", [prompt], [prompt])
+    write_transcript(
+        cursor / "p" / "agent-transcripts" / "cursor-parent" / "subagents" / "cursor-child.jsonl",
+        prompt,
+    )
+    both("stale-copy", [prompt, tool("a")], [prompt, tool("a")])
+    write_transcript(grok / "q" / "agent-transcripts" / "stale-copy" / "stale-copy.jsonl", prompt)
+    out = tmp_path / "inventory"
+    receipt = build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
+    held = {(item.provider, item.source_id) for item in iter_estate(out / "session-corpus.db")}
+    assert ("cursor", "same") in held and ("grokcli", "same") not in held
+    assert {sid for provider, sid in held if provider == "grokcli"} == {
+        "other-input",
+        "longer",
+        "parent",
+        "child",
+        "broken-cursor",
+        "broken-grok",
+        "grok-error",
+        "bad-bytes",
+        "empty-body",
+        "null-content",
+        "null-block",
+        "cursor-parent",
+        "stale-copy",
+    }
+    assert receipt["families"]["grok"]["artifacts_by_classification"] == {
+        "same_conversation_as_cursor": 1
+    }
+
+
+def test_a_cursor_copy_larger_than_the_grok_copy_does_not_replace_it(tmp_path):
+    cursor, grok = tmp_path / "cursor", tmp_path / "grok"
+    prompt = text("user", "Synthetic shared prompt")
+    ended = {"type": "turn_ended", "status": "success"}
+    for home, rows in ((cursor, [prompt, *[ended] * 30]), (grok, [prompt])):
+        write_transcript(home / "p" / "agent-transcripts" / "padded" / "padded.jsonl", *rows)
+    out = tmp_path / "inventory"
+    build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
+    # A build may declare any read limit; one between the two sizes must still find the text.
+    readable = {
+        (item.provider, item.source_id)
+        for item in iter_estate(out / "session-corpus.db", max_source_bytes=512)
+        if item.messages
+    }
+    assert readable == {("grokcli", "padded")}
+
+
+def test_a_cursor_row_with_no_transcript_path_does_not_replace_the_grok_copy(tmp_path, monkeypatch):
+    cursor, grok = tmp_path / "cursor", tmp_path / "grok"
+    for home in (cursor, grok):
+        write_transcript(
+            home / "p" / "agent-transcripts" / "bare" / "bare.jsonl",
+            text("user", "Synthetic shared prompt"),
+        )
+    observe = library_inventory._observe
+
+    def without_cursor(conn, family, *args, **kwargs):
+        if family != "cursor":
+            observe(conn, family, *args, **kwargs)
+
+    monkeypatch.setattr(library_inventory, "_observe", without_cursor)
+    out = tmp_path / "inventory"
+    receipt = build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
+    assert receipt["families"]["grok"]["sessions"] == 1

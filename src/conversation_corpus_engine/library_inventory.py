@@ -1756,7 +1756,11 @@ def _cursor(
     family: str = "cursor",
     label: str = "Cursor",
 ) -> None:
-    """Inventory Cursor-layout transcripts; Grok agent-host writes the same layout and records."""
+    """Inventory Cursor-layout transcripts; Grok agent-host writes the same layout and records.
+
+    One conversation can sit in both homes. A Grok transcript that says what the Cursor copy of
+    the same native ID says is accounted for as an artifact, so it is stored once, under Cursor.
+    """
     candidates = {}
     for declarations, archived in ((projects, False), (archives, True)):
         for root in _roots(run, family, declarations):
@@ -1768,9 +1772,14 @@ def _cursor(
                     _unresolved(run.conn, family, path, "transcript", "source_not_regular_file")
                     continue
                 candidates[path] = identity
-    for path in _fold(run, family, list(candidates), scope=candidates.__getitem__):
+    kept = _fold(run, family, list(candidates), scope=candidates.__getitem__)
+    held = _held_by_cursor(run, candidates, kept) if family == "grok" else set()
+    for path in kept:
         run.check()
         sid, kind, parent = candidates[path]
+        if sid in held:
+            _artifact(run.conn, family, path, "transcript", "same_conversation_as_cursor")
+            continue
         with _source(run, family, path, "transcript"):
             _upsert(
                 run.conn,
@@ -1782,6 +1791,102 @@ def _cursor(
                 title=f"{label} session {sid}",
             )
             _observe(run.conn, family, path, "transcript", sid)
+
+
+def _conversation_digest(run: _Run, path: Path) -> str | None:
+    """Hash every record of a Cursor-layout transcript, or None when that proves nothing.
+
+    A successful turn outcome and tool-call ids are bookkeeping that one host writes and the
+    other omits. Any other difference, in any field or record, keeps the copies apart, and so
+    does a file that cannot be read, decoded or parsed, or that holds no message or an empty one.
+    """
+    digest = hashlib.sha256()
+    messages = 0
+    try:
+        with path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                if number % 1000 == 0:
+                    run.check()
+                if not line.strip():
+                    continue
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    return None
+                if record == {"type": "turn_ended", "status": "success"}:
+                    continue
+                if "role" in record or "message" in record:
+                    message = record.get("message")
+                    blocks = message.get("content") if isinstance(message, dict) else None
+                    if (
+                        not isinstance(blocks, list)
+                        or not blocks
+                        or not all(isinstance(block, dict) for block in blocks)
+                    ):
+                        return None
+                    content = [
+                        {key: value for key, value in block.items() if key != "id"}
+                        if block.get("type") == "tool_use"
+                        else block
+                        for block in blocks
+                    ]
+                    record = {**record, "message": {**message, "content": content}}
+                    messages += 1
+                digest.update(json.dumps(record, sort_keys=True).encode() + b"\n")
+    except (OSError, ValueError, RecursionError):
+        return None
+    return digest.hexdigest() if messages else None
+
+
+def _no_larger(these: Sequence[Path], those: Sequence[Path]) -> bool:
+    try:
+        return max((p.stat().st_size for p in these), default=0) <= min(
+            p.stat().st_size for p in those
+        )
+    except OSError:
+        return False
+
+
+def _held_by_cursor(
+    run: _Run, candidates: dict[Path, tuple[str, str, str | None]], kept: Sequence[Path]
+) -> set[str]:
+    """Grok session IDs that Cursor already holds, judged on every copy in both homes.
+
+    Only a root session without subagents qualifies, so no parent link is ever lost. No Cursor
+    copy may be larger than a Grok copy: the build's per-source read limit is unknown here, and
+    this way any limit that rejects the Cursor copy rejects the Grok copy as well.
+    """
+    copies: dict[str, list[Path]] = defaultdict(list)
+    for path in kept:
+        copies[candidates[path][0]].append(path)
+    linked = {parent for _, _, parent in candidates.values() if parent}
+    linked |= {sid for sid, kind, _ in candidates.values() if kind != "root"}
+    linked |= {
+        parent
+        for (parent,) in run.conn.execute(
+            "SELECT parent_session_id FROM sessions WHERE agent_family='cursor' AND parent_session_id IS NOT NULL"
+        )
+    }
+    held = set()
+    for sid, paths in copies.items():
+        run.check()
+        row = run.conn.execute(
+            "SELECT session_kind FROM sessions WHERE agent_family='cursor' AND session_id=?",
+            (sid,),
+        ).fetchone()
+        if sid in linked or not row or row[0] != "root":
+            continue
+        cursor_paths = [
+            Path(source)
+            for (source,) in run.conn.execute(
+                "SELECT source_path FROM source_observations "
+                "WHERE agent_family='cursor' AND native_id=?",
+                (sid,),
+            )
+        ]
+        said = {_conversation_digest(run, path) for path in paths + cursor_paths}
+        if cursor_paths and len(said) == 1 and None not in said and _no_larger(cursor_paths, paths):
+            held.add(sid)
+    return held
 
 
 def _now() -> str:
