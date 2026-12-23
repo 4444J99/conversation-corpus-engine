@@ -1814,17 +1814,22 @@ def _conversation_digest(run: _Run, path: Path) -> str | None:
                     return None
                 if record == {"type": "turn_ended", "status": "success"}:
                     continue
-                message = record.get("message")
-                if isinstance(message, dict) and isinstance(message.get("content"), list):
+                if "role" in record or "message" in record:
+                    message = record.get("message")
+                    blocks = message.get("content") if isinstance(message, dict) else None
+                    if (
+                        not isinstance(blocks, list)
+                        or not blocks
+                        or not all(isinstance(block, dict) for block in blocks)
+                    ):
+                        return None
                     content = [
                         {key: value for key, value in block.items() if key != "id"}
-                        if isinstance(block, dict) and block.get("type") == "tool_use"
+                        if block.get("type") == "tool_use"
                         else block
-                        for block in message["content"]
+                        for block in blocks
                     ]
                     record = {**record, "message": {**message, "content": content}}
-                    if not content:
-                        return None
                     messages += 1
                 digest.update(json.dumps(record, sort_keys=True).encode() + b"\n")
     except (OSError, ValueError, RecursionError):
@@ -1855,6 +1860,12 @@ def _held_by_cursor(
         copies[candidates[path][0]].append(path)
     linked = {parent for _, _, parent in candidates.values() if parent}
     linked |= {sid for sid, kind, _ in candidates.values() if kind != "root"}
+    linked |= {
+        parent
+        for (parent,) in run.conn.execute(
+            "SELECT parent_session_id FROM sessions WHERE agent_family='cursor' AND parent_session_id IS NOT NULL"
+        )
+    }
     held = set()
     for sid, paths in copies.items():
         run.check()

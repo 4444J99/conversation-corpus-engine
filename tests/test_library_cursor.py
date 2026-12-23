@@ -212,6 +212,14 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
         raw.write(b'{"note": "\\xff"}\n'.replace(b"\\xff", b"\xff"))
     blank = {"role": "assistant", "message": {"content": []}}
     both("empty-body", [prompt, blank], [prompt, blank])
+    for sid, content in (("null-content", None), ("null-block", [None])):
+        odd = {"role": "assistant", "message": {"content": content}}
+        both(sid, [prompt, odd], [prompt, odd])
+    both("cursor-parent", [prompt], [prompt])
+    write_transcript(
+        cursor / "p" / "agent-transcripts" / "cursor-parent" / "subagents" / "cursor-child.jsonl",
+        prompt,
+    )
     both("stale-copy", [prompt, tool("a")], [prompt, tool("a")])
     write_transcript(grok / "q" / "agent-transcripts" / "stale-copy" / "stale-copy.jsonl", prompt)
     out = tmp_path / "inventory"
@@ -228,6 +236,9 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
         "grok-error",
         "bad-bytes",
         "empty-body",
+        "null-content",
+        "null-block",
+        "cursor-parent",
         "stale-copy",
     }
     assert receipt["families"]["grok"]["artifacts_by_classification"] == {
