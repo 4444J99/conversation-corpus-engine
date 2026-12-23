@@ -2084,10 +2084,10 @@ def test_antigravity_chunk_beside_its_compressed_copy_is_read_once(tmp_path, cop
     logs = root / "brain" / "session-1" / ".system_generated" / "logs"
     chunks = logs / "chunks" / "transcript_full"
     jsonl(logs / "transcript_full.jsonl", _ag_steps("first", "second"))
-    jsonl(chunks / "00000000.jsonl", _ag_steps("first"))
     compressed = zst(chunks / "00000000.jsonl.zst", _ag_steps("first"))
     if copy == "partial":  # the compressor had not finished writing it
         compressed.write_bytes(compressed.read_bytes()[:9])
+    jsonl(chunks / "00000000.jsonl", _ag_steps("first"))  # last: the helper removes the plain file
     zst(chunks / "00000001.jsonl.zst", _ag_steps("second", start=1))
 
     item = _ag_item(tmp_path, root)
