@@ -31,6 +31,8 @@ from typing import Any
 from .archive_model import Conversation, Message, to_iso
 
 READER = "library-native@1.1.2"
+# Per-source read limit of a library build that declares none.
+DEFAULT_NATIVE_MAX_SOURCE_BYTES = 64 * 1024**2
 OPENCODE_V2_PARTS_READER = "library-native@1.1.3"
 CURSOR_TRANSCRIPT_READER = "library-native@1.1.4"
 GROK_TRANSCRIPT_READER = "library-native@1.1.8"

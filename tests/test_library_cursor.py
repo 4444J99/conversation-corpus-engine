@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from conversation_corpus_engine import library_inventory
 from conversation_corpus_engine.attribution_rules import CLI_PROVIDERS
 from conversation_corpus_engine.cli import build_parser
 from conversation_corpus_engine.corpus_store import register_corpus_store
@@ -210,6 +211,8 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
     both("bad-bytes", [prompt], [prompt])
     with (cursor / "p" / "agent-transcripts" / "bad-bytes" / "bad-bytes.jsonl").open("ab") as raw:
         raw.write(b'{"note": "\\xff"}\n'.replace(b"\\xff", b"\xff"))
+    blank = {"role": "assistant", "message": {"content": []}}
+    both("empty-body", [prompt, blank], [prompt, blank])
     both("stale-copy", [prompt, tool("a")], [prompt, tool("a")])
     write_transcript(grok / "q" / "agent-transcripts" / "stale-copy" / "stale-copy.jsonl", prompt)
     out = tmp_path / "inventory"
@@ -225,8 +228,28 @@ def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_
         "broken-grok",
         "grok-error",
         "bad-bytes",
+        "empty-body",
         "stale-copy",
     }
     assert receipt["families"]["grok"]["artifacts_by_classification"] == {
         "same_conversation_as_cursor": 1
     }
+
+
+def test_a_cursor_copy_too_large_to_read_does_not_replace_the_grok_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(library_inventory, "DEFAULT_NATIVE_MAX_SOURCE_BYTES", 512)
+    cursor, grok = tmp_path / "cursor", tmp_path / "grok"
+    prompt = text("user", "Synthetic shared prompt")
+    ended = {"type": "turn_ended", "status": "success"}
+    for sid, padding in (("small", 1), ("oversize", 30)):
+        for home, rows in ((cursor, [prompt, *[ended] * padding]), (grok, [prompt])):
+            write_transcript(home / "p" / "agent-transcripts" / sid / f"{sid}.jsonl", *rows)
+    out = tmp_path / "inventory"
+    build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
+    database = out / "session-corpus.db"
+    readable = {
+        (item.provider, item.source_id)
+        for item in iter_estate(database, max_source_bytes=512)
+        if item.messages
+    }
+    assert readable == {("cursor", "small"), ("grokcli", "oversize")}

@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from .library_native import READER
+from .library_native import DEFAULT_NATIVE_MAX_SOURCE_BYTES, READER
 
 IMPLEMENTATION = "library-inventory@1.0.0"
 RECEIPT_SCHEMA = "cce.library-inventory-receipt"
@@ -1798,7 +1798,7 @@ def _conversation_digest(run: _Run, path: Path) -> str | None:
 
     A successful turn outcome and tool-call ids are bookkeeping that one host writes and the
     other omits. Any other difference, in any field or record, keeps the copies apart, and so
-    does a file that cannot be read, decoded or parsed, or that holds no message.
+    does a file that cannot be read, decoded or parsed, or that holds no message or an empty one.
     """
     digest = hashlib.sha256()
     messages = 0
@@ -1823,11 +1823,20 @@ def _conversation_digest(run: _Run, path: Path) -> str | None:
                         for block in message["content"]
                     ]
                     record = {**record, "message": {**message, "content": content}}
-                    messages += bool(content)
+                    if not content:
+                        return None
+                    messages += 1
                 digest.update(json.dumps(record, sort_keys=True).encode() + b"\n")
     except (OSError, ValueError, RecursionError):
         return None
     return digest.hexdigest() if messages else None
+
+
+def _oversize(path: Path) -> bool:
+    try:
+        return path.stat().st_size > DEFAULT_NATIVE_MAX_SOURCE_BYTES
+    except OSError:
+        return True
 
 
 def _held_by_cursor(
@@ -1835,7 +1844,8 @@ def _held_by_cursor(
 ) -> set[str]:
     """Grok session IDs that Cursor already holds, judged on every copy in both homes.
 
-    Only a root session without subagents qualifies, so no parent link is ever lost.
+    Only a root session without subagents qualifies, so no parent link is ever lost. A Cursor
+    copy over the reader's default size limit keeps the Grok copy too: the build could not read it.
     """
     copies: dict[str, list[Path]] = defaultdict(list)
     for path in kept:
@@ -1851,7 +1861,7 @@ def _held_by_cursor(
         ).fetchone()
         if sid in linked or not row or row[0] != "root":
             continue
-        paths += [
+        cursor_paths = [
             Path(source)
             for (source,) in run.conn.execute(
                 "SELECT source_path FROM source_observations "
@@ -1859,7 +1869,9 @@ def _held_by_cursor(
                 (sid,),
             )
         ]
-        said = {_conversation_digest(run, path) for path in paths}
+        if any(_oversize(path) for path in cursor_paths):
+            continue
+        said = {_conversation_digest(run, path) for path in paths + cursor_paths}
         if len(said) == 1 and None not in said:
             held.add(sid)
     return held

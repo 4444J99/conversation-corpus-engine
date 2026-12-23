@@ -40,7 +40,7 @@ from .library_lease import (
 from .library_lease import (
     refresh_state_is_active as _refresh_state_is_active,
 )
-from .library_native import iter_estate
+from .library_native import DEFAULT_NATIVE_MAX_SOURCE_BYTES, iter_estate
 from .library_resume import (
     DISK_FLOOR,
     JOURNAL_SOURCES_SCHEMA,
@@ -243,7 +243,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> dict[str, int]:
         manifest.get(key) for key in (*_PATH_SOURCES, "documents", "orca_journals")
     ):
         raise ValueError("export resume cannot include new source declarations")
-    native_limit = manifest.get("native_max_source_bytes", 64 * 1024**2)
+    native_limit = manifest.get("native_max_source_bytes", DEFAULT_NATIVE_MAX_SOURCE_BYTES)
     if isinstance(native_limit, bool) or not isinstance(native_limit, int) or native_limit <= 0:
         raise ValueError("native_max_source_bytes must be positive")
     limits = {**DEFAULT_LIMITS, **manifest.get("limits", {})}
@@ -358,7 +358,9 @@ def _ingest_manifest(
         for item in iter_estate(
             Path(database_name),
             report=native_report,
-            max_source_bytes=manifest.get("native_max_source_bytes", 64 * 1024**2),
+            max_source_bytes=manifest.get(
+                "native_max_source_bytes", DEFAULT_NATIVE_MAX_SOURCE_BYTES
+            ),
         ):
             accept(item)
         report["sources"].append(
