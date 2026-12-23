@@ -179,3 +179,44 @@ def test_grok_agent_host_transcripts_import_by_native_id_in_order(tmp_path, caps
         "grok_message_body_missing"
     }
     assert "grokcli" in CLI_PROVIDERS
+
+
+def test_a_session_held_by_cursor_and_grok_is_stored_once_only_when_it_says_the_same(tmp_path):
+    cursor, grok = tmp_path / "cursor", tmp_path / "grok"
+
+    def tool(value: str, **extra: str) -> dict:
+        block = {"type": "tool_use", "name": "Read", "input": {"path": value}, **extra}
+        return {"role": "assistant", "message": {"content": [block]}}
+
+    def both(sid: str, cursor_rows: list, grok_rows: list) -> None:
+        for home, rows in ((cursor, cursor_rows), (grok, grok_rows)):
+            write_transcript(home / "p" / "agent-transcripts" / sid / f"{sid}.jsonl", *rows)
+
+    prompt = text("user", "Synthetic shared prompt")
+    ended = {"type": "turn_ended", "status": "success"}
+    both("same", [prompt, tool("a"), ended], [prompt, tool("a", id="call-1")])
+    both("other-input", [prompt, tool("a")], [prompt, tool("b", id="call-1")])
+    both("longer", [prompt], [prompt, text("assistant", "Synthetic later reply")])
+    both("parent", [prompt], [prompt])
+    write_transcript(
+        grok / "p" / "agent-transcripts" / "parent" / "subagents" / "child.jsonl", prompt
+    )
+    for sid, broken in (("broken-cursor", cursor), ("broken-grok", grok)):
+        both(sid, [prompt], [prompt])
+        with (broken / "p" / "agent-transcripts" / sid / f"{sid}.jsonl").open("a") as stream:
+            stream.write('{"role": "assis')
+    out = tmp_path / "inventory"
+    receipt = build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
+    held = {(item.provider, item.source_id) for item in iter_estate(out / "session-corpus.db")}
+    assert ("cursor", "same") in held and ("grokcli", "same") not in held
+    assert {sid for provider, sid in held if provider == "grokcli"} == {
+        "other-input",
+        "longer",
+        "parent",
+        "child",
+        "broken-cursor",
+        "broken-grok",
+    }
+    assert receipt["families"]["grok"]["artifacts_by_classification"] == {
+        "same_conversation_as_cursor": 1
+    }

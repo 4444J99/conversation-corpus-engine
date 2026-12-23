@@ -308,6 +308,11 @@ Source flags, each repeatable and read in the order given (a path declared twice
 | `--grok-projects DIR` | Grok agent-host `projects` directory. Transcripts use the Cursor layout and records, are inventoried as family `grok`, and are stored as provider `grokcli` (`grok` is the web export) |
 | `--max-seconds N` | Wall-clock budget (default 7200) |
 
+A Grok transcript whose native ID also has a Cursor transcript, with the same messages and
+tool calls (turn outcomes and tool-call ids aside), is stored once under Cursor and counted as
+`same_conversation_as_cursor` in the receipt. Copies that differ are both stored. Declare both
+homes in the same run, or the comparison has nothing to compare with.
+
 Grok `prompt_history.jsonl` is not read, so a session whose transcript is empty stays
 `metadata_only`. Do not declare these sources to a live library until its exclusion policy covers them.
 
