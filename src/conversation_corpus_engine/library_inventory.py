@@ -1884,7 +1884,7 @@ def _held_by_cursor(
             )
         ]
         said = {_conversation_digest(run, path) for path in paths + cursor_paths}
-        if len(said) == 1 and None not in said and _no_larger(cursor_paths, paths):
+        if cursor_paths and len(said) == 1 and None not in said and _no_larger(cursor_paths, paths):
             held.add(sid)
     return held
 

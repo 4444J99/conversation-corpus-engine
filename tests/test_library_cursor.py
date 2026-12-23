@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from conversation_corpus_engine import library_inventory
 from conversation_corpus_engine.attribution_rules import CLI_PROVIDERS
 from conversation_corpus_engine.cli import build_parser
 from conversation_corpus_engine.corpus_store import register_corpus_store
@@ -261,3 +262,22 @@ def test_a_cursor_copy_larger_than_the_grok_copy_does_not_replace_it(tmp_path):
         if item.messages
     }
     assert readable == {("grokcli", "padded")}
+
+
+def test_a_cursor_row_with_no_transcript_path_does_not_replace_the_grok_copy(tmp_path, monkeypatch):
+    cursor, grok = tmp_path / "cursor", tmp_path / "grok"
+    for home in (cursor, grok):
+        write_transcript(
+            home / "p" / "agent-transcripts" / "bare" / "bare.jsonl",
+            text("user", "Synthetic shared prompt"),
+        )
+    observe = library_inventory._observe
+
+    def without_cursor(conn, family, *args, **kwargs):
+        if family != "cursor":
+            observe(conn, family, *args, **kwargs)
+
+    monkeypatch.setattr(library_inventory, "_observe", without_cursor)
+    out = tmp_path / "inventory"
+    receipt = build_inventory(InventorySources(cursor_projects=[cursor], grok_projects=[grok]), out)
+    assert receipt["families"]["grok"]["sessions"] == 1
