@@ -2127,3 +2127,21 @@ def test_antigravity_compressed_transcript_through_census_or_symlink(tmp_path, v
 
     assert [m.text for m in item.messages] == ["first"]
     assert item.extra["findings"] == []
+
+
+@pytest.mark.skipif(ZSTD is None, reason="zstd is not installed")
+@pytest.mark.parametrize("unusable", ["directory", "escaping_symlink"])
+def test_antigravity_unusable_plain_transcript_does_not_hide_compressed_copy(tmp_path, unusable):
+    root = tmp_path / "ag"
+    logs = root / "brain" / "session-1" / ".system_generated" / "logs"
+    compressed = zst(logs / "transcript_full.jsonl.zst", _ag_steps("first"))
+    plain = logs / "transcript_full.jsonl"
+    if unusable == "directory":
+        plain.mkdir()
+    else:
+        plain.symlink_to(jsonl(tmp_path / "outside.jsonl", _ag_steps("outside")))
+
+    item = _ag_item(tmp_path, root)
+
+    assert (str(compressed), "transcript", "session-1") in observed(tmp_path, "antigravity")
+    assert [m.text for m in item.messages] == ["first"]

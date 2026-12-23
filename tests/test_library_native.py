@@ -3,7 +3,9 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -1374,3 +1376,21 @@ def test_antigravity_unsupported_origin_and_type_are_not_full(tmp_path):
         "unrecognized_user_origin",
         "unsupported_transcript_step_type",
     }
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd is not installed")
+@pytest.mark.parametrize("escapes", [False, True])
+def test_codex_compressed_rollout_fallback_stays_inside_its_root(tmp_path, escapes):
+    home = tmp_path / "home"
+    home.mkdir()
+    plain = jsonl(tmp_path / "saved.jsonl", [codex_message("u", "body")])
+    saved = (tmp_path if escapes else home) / "saved.jsonl.zst"
+    subprocess.run(["zstd", "-q", str(plain), "-o", str(saved)], check=True)
+    (home / "rollout-s.jsonl.zst").symlink_to(saved)
+    source = home / "state.sqlite"
+    with sqlite3.connect(source) as c:
+        c.execute("CREATE TABLE threads (id TEXT,rollout_path TEXT)")
+        c.execute("INSERT INTO threads VALUES (?,?)", ("s", str(home / "rollout-s.jsonl")))
+    item = next(iter_estate(estate(tmp_path, [("codex", "s", source)])))
+    assert [m.text for m in item.messages] == ([] if escapes else ["body"])
+    assert any(f.startswith("native_path_escape") for f in item.extra["findings"]) is escapes

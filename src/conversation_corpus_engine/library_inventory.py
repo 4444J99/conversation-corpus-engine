@@ -1256,20 +1256,21 @@ def _antigravity(run: _Run, sources: Sequence[Path]) -> None:
             if not databases:
                 _unresolved(run.conn, family, path, "source", "no_native_databases")
             units.extend(("database", database) for database in databases)
-            # One transcript per session: the plain file wins over its compressed copy.
+            # One transcript per session: a usable plain file wins over its compressed copy.
             transcripts: dict[Path, Path] = {}
             for name in ANTIGRAVITY_TRANSCRIPT_NAMES:
-                for found in (path / "brain").glob(f"*/.system_generated/logs/{name}"):
-                    transcripts.setdefault(found.parent, found)
-            for candidate in sorted(transcripts.values()):
-                resolved = _contained(run, family, path, candidate)
-                if resolved is not None and resolved.is_file():
-                    # The logical path binds the session and locates its chunk directory.
-                    units.append(("transcript", candidate))
-                elif resolved is not None:
-                    _unresolved(
-                        run.conn, family, candidate, "transcript", "source_not_regular_file"
-                    )
+                for candidate in sorted((path / "brain").glob(f"*/.system_generated/logs/{name}")):
+                    if candidate.parent in transcripts:
+                        continue
+                    resolved = _contained(run, family, path, candidate)
+                    if resolved is not None and resolved.is_file():
+                        # The logical path binds the session and locates its chunk directory.
+                        transcripts[candidate.parent] = candidate
+                    elif resolved is not None:
+                        _unresolved(
+                            run.conn, family, candidate, "transcript", "source_not_regular_file"
+                        )
+            units.extend(("transcript", found) for found in sorted(transcripts.values()))
         elif path.is_file():
             units.append(("database" if path.suffix in DATABASE_SUFFIXES else "census", path))
         else:

@@ -226,37 +226,39 @@ def read_native_source_bytes(path: Path, limit: int) -> tuple[bytes, str]:
         if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
             raise ValueError("source_changed_during_read")
         raw = handle.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError("source_too_large")
-    digest = hashlib.sha256(raw).hexdigest()
-    if path.suffix == ".gz":
-        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
-            raw = stream.read(limit + 1)
-    elif path.suffix == ".zst":
-        executable = shutil.which("zstd")
-        if not executable:
-            raise ValueError("zstd_unavailable")
-        with subprocess.Popen(
-            # zstd ignores a symlinked input; containment is checked by the callers.
-            [executable, "-q", "-d", "-c", "--", str(path.resolve())],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        ) as process:
-            timer = threading.Timer(SOURCE_TIMEOUT, process.kill)
-            timer.start()
-            try:
-                assert process.stdout is not None
-                raw = process.stdout.read(limit + 1)
-                if len(raw) > limit:
-                    process.kill()
-                code = process.wait(timeout=2)
-                if code and len(raw) <= limit:
-                    raise ValueError("zstd_decode_failed_or_timeout")
-            finally:
-                timer.cancel()
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=2)
+        if len(raw) > limit:
+            raise ValueError("source_too_large")
+        digest = hashlib.sha256(raw).hexdigest()
+        if path.suffix == ".gz":
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
+                raw = stream.read(limit + 1)
+        elif path.suffix == ".zst":
+            executable = shutil.which("zstd")
+            if not executable:
+                raise ValueError("zstd_unavailable")
+            # Decode the file that was checked and hashed, never a path opened again.
+            os.lseek(handle.fileno(), 0, os.SEEK_SET)
+            with subprocess.Popen(
+                [executable, "-q", "-d", "-c"],
+                stdin=handle,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                timer = threading.Timer(SOURCE_TIMEOUT, process.kill)
+                timer.start()
+                try:
+                    assert process.stdout is not None
+                    raw = process.stdout.read(limit + 1)
+                    if len(raw) > limit:
+                        process.kill()
+                    code = process.wait(timeout=2)
+                    if code and len(raw) <= limit:
+                        raise ValueError("zstd_decode_failed_or_timeout")
+                finally:
+                    timer.cancel()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=2)
     if len(raw) > limit:
         raise ValueError("source_too_large")
     after = path.stat()
@@ -1140,6 +1142,9 @@ def _database(path: Path, family: str, body: _Body, observation: dict[str, Any])
                     and candidate.with_suffix(candidate.suffix + ".zst").is_file()
                 ):
                     candidate = candidate.with_suffix(candidate.suffix + ".zst")
+                    if not candidate.resolve().is_relative_to(path.parent.resolve()):
+                        body.finding("native_path_escape", path)
+                        continue
                 _read_source(candidate, family, body, f"threads/{body.native_id}/rollout_path")
         elif family == "copilot" and "turns" in tables:
             for row in rows(
