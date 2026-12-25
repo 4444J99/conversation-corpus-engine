@@ -16,7 +16,10 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_block.state_block import StateBlock
 from markdown_it.rules_inline.backticks import backtick
 
-VERSION = "4.3.0"
+VERSION = "4.4.0"
+# The characters this parser version trims from paragraphs and headings. str.strip() also takes
+# U+00A0, U+3000 and other Unicode spaces, which 4.4.0 keeps, so it would shift every offset.
+TRIMMED = " \t\n\r"
 LINES = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n|$)")
 
 
@@ -75,8 +78,8 @@ class SourceMap:
 class InlineMap:
     def __init__(self, text, rows):
         self.text = text
-        self.content = text.strip()
-        self.trim = len(text) - len(text.lstrip())
+        self.content = text.strip(TRIMMED)
+        self.trim = len(text) - len(text.lstrip(TRIMMED))
         self.rows = rows
         self.output_starts = [row[0] for row in rows]
         self.source_starts = [row[1] for row in rows]
@@ -104,7 +107,7 @@ class MappedState(StateBlock):
         value = super().getLines(begin, end, indent, keepLastLF)
         if self.parentType != "paragraph" or begin >= end:
             return value
-        # Trace the indentation walk of markdown-it-py 4.3.0 getLines (MIT).
+        # Trace the indentation walk of markdown-it-py 4.4.0 getLines (MIT).
         # The parser's own result remains authoritative and its length is checked.
         rows = []
         output = 0

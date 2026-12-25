@@ -39,6 +39,20 @@ def test_multiline_containers_keep_exact_raw_offsets(context, raw):
     assert stats["inline_blocks_parsed"] == 1
 
 
+@pytest.mark.parametrize("space", ["\u00a0", "\u3000", "\u2003", "\x0c"])
+@pytest.mark.parametrize(
+    "layout",
+    ["{}a `code x` b\n", "# {}a `code x` b\n", "> {}a `code\n> x` b\n", "- {}a `code\n  x` b\n"],
+)
+def test_a_leading_space_the_parser_keeps_does_not_shift_offsets(context, layout, space):
+    raw = layout.format(space).encode()
+    cut = raw.index(b"code") + 2
+    spans, _ = context.code_spans(raw, [cut])
+    assert [(span["span_start"], span["span_end"]) for span in spans] == [
+        (raw.index(b"`"), raw.rindex(b"`") + 1)
+    ]
+
+
 def test_code_cannot_cross_paragraph_or_fenced_block_boundaries(context):
     raw = b"`first paragraph\n\nsecond paragraph`\n\n```text\n`inside\nblock`\n```\n"
     spans, _ = context.code_spans(raw, [raw.index(b"second"), raw.index(b"block")])
