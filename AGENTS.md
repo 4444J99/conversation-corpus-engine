@@ -6,7 +6,7 @@ Global policy: `/Users/4jp/AGENTS.md` applies and cannot be overridden.
 `src/conversation_corpus_engine/` contains the canonical package. Keep cross-corpus logic in `federation.py`, federated canon materialization in `federated_canon.py`, retrieval helpers in `answering.py`, source freshness in `source_lifecycle.py`, policy governance in `source_policy.py`, `governance_policy.py`, `governance_replay.py`, and `governance_candidates.py`, corpus promotion logic in `corpus_diff.py` and `corpus_candidates.py`, composed provider workflows in `provider_import.py` and `provider_refresh.py`, publishable contract logic in `schema_validation.py` plus `schemas/`, and outward-facing export logic in `surface_exports.py`. Put thin CLI wiring in `cli.py`; avoid burying business logic in command handlers. Tests live in `tests/`.
 
 ## Build, Test, and Development Commands
-- `pip install -e ".[dev]"`: install the package in editable mode.
+- `pip install -e ".[dev,sealed]"`: install the package in editable mode.
 - `pytest -v`: run the extracted regression suite.
 - `ruff check src/ tests/`: lint the codebase.
 - `cce corpus list --project-root /path/to/project`: inspect registered corpora.

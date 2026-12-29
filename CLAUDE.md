@@ -27,7 +27,7 @@ This repo exists within a system transitioning from numbered organs to named fun
 pipx install git+https://github.com/organvm-i-theoria/conversation-corpus-engine.git
 
 # Development install (editable with test/lint deps)
-pip install -e ".[dev]"
+pip install -e ".[dev,sealed]"
 ```
 
 ## Commands
