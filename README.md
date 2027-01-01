@@ -37,7 +37,7 @@ The personal-capacity counterpart is [`4444J99/application-pipeline`](https://gi
 For local development:
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[dev,sealed]"
 ```
 
 For tool-host integration (when a package release is published to your index, e.g. PyPI):
